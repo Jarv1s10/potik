@@ -81,7 +81,7 @@ class Transaction:
     Middleware sees it in the `commit` stage (see `BaseMiddleware.commit`).
 
     Attributes:
-        offsets: The offset to resume from of each `(topic, partition)`, one past its last handled record. It may instead be the start offset that the offset policy picked for a new assignment, with no handled records.
+        offsets: The offset to resume from of each `(topic, partition)`, one past its last handled record. At the end of the partition, it is also past the transaction markers and aborted records that follow the record. It may come without handled records, when a partition ends in such markers, or when the offset policy picked a start offset for a new assignment.
         outputs: The records to produce.
     """
 
@@ -121,7 +121,7 @@ class RuntimeStatus:
     Attributes:
         running: Whether the run has started and is neither stopping nor stopped.
         polled_at: When the consumer's last poll returned, or when polling started, or None before the run starts. The runtime polls at least every 200ms, except during a rebalance or a shutdown.
-        oldest_uncommitted_at: When the oldest batch that waits for its transaction got its first handled record or policy-selected offset, or None if no batch waits.
+        oldest_uncommitted_at: When the oldest batch that waits for its transaction got its first handled record, or its first offset without one (see `Transaction.offsets`), or None if no batch waits.
         failure: The error that stopped the run, or None. An error of a middleware's lifespan is not recorded here, but `run()` raises it.
         partitions: The assigned partitions.
     """
