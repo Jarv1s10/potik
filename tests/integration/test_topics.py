@@ -5,6 +5,8 @@ from functools import partial
 
 import anyio
 import pytest
+from confluent_kafka import Producer as Client
+from confluent_kafka.admin import NewPartitions
 
 import potik
 from potik import (
@@ -107,3 +109,28 @@ async def test_producer_checks_its_topics_when_entered(workload) -> None:
     assert raised.value.missing == (missing,)
     async with Producer(work.bootstrap, middleware=[TopicCheckMiddleware((work.target,))]) as checked:
         await checked.send(ProducerRecord(work.target, None, b"v"))
+
+
+async def test_a_partition_added_to_a_live_topic_is_handled(workload) -> None:
+    """The group assigns it before every broker connection knows it, so the first offset reads can fail with `_UNKNOWN_PARTITION`."""
+    work = workload(1, 1)
+    handled = [anyio.Event(), anyio.Event()]  # by partition
+
+    async def handler(record: ConsumerRecord) -> Sequence[ProducerRecord]:
+        handled[record.partition() or 0].set()
+        return ()
+
+    async with anyio.create_task_group() as tasks:
+        await tasks.start(partial(Runtime(work.config(), [work.source], handler).run, handle_signals=False))
+        with anyio.fail_after(30):
+            await handled[0].wait()
+        await anyio.sleep(1)  # Until the client's metadata settles, as in a run that has been up for long.
+        work.admin.create_partitions([NewPartitions(work.source, 2)])[work.source].result()
+        client = Client({"bootstrap.servers": work.bootstrap, "topic.metadata.refresh.interval.ms": 500})
+        while client.list_topics(work.source).topics[work.source].partitions.keys() != {0, 1}:
+            await anyio.sleep(0.1)
+        client.produce(work.source, b"v", b"k", 1)
+        assert await anyio.to_thread.run_sync(client.flush, 30) == 0
+        with anyio.fail_after(60):
+            await handled[1].wait()
+        tasks.cancel_scope.cancel()

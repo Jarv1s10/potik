@@ -15,8 +15,8 @@ __all__: list[str] = []
 
 type _Call = Callable[[Consumer], None]
 
-# librdkafka 2.16.0 fails a watermark read, rather than retrying it, when it loses the connection, e.g. to an IPv6 address that the broker does not listen on, or destroys its broker handle, e.g. the bootstrap one.
-_WATERMARKS_RETRIED = frozenset({KafkaError._TRANSPORT, KafkaError._DESTROY_BROKER})
+# librdkafka 2.16.0 fails a watermark read, rather than retrying it, when it loses the connection, e.g. to an IPv6 address that the broker does not listen on, or destroys its broker handle, e.g. the bootstrap one. It also fails one for a partition that the topic gained since the client last read its metadata, although the group assigns the partition right away.
+_WATERMARKS_RETRIED = frozenset({KafkaError._TRANSPORT, KafkaError._DESTROY_BROKER, KafkaError._UNKNOWN_PARTITION})
 # librdkafka 2.16.0 retries a committed-offsets read that loses its connection or waits for a coordinator, but fails it when the coordinator's connection times out, e.g. when a heartbeat to a stalled broker times out, or when the group's coordinator moves to another broker.
 _COMMITTED_RETRIED = frozenset(
     {
