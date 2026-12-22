@@ -50,4 +50,4 @@ Each transaction's span starts a trace of its own. `transaction_sample_ratio` gi
 tracing = TracingMiddleware(transaction_sample_ratio=0.1)
 ```
 
-The [tracing example](https://github.com/Jarv1s10/potik/tree/dev/examples/tracing) runs three services with Jaeger.
+The [tracing example](https://github.com/Jarv1s10/potik/tree/main/examples/tracing) runs three services with Jaeger.

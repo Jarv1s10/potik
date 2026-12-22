@@ -68,4 +68,4 @@ A listener reads only replies that arrive after it opens, so a restarted replica
 
 Check `listener.failure` in the liveness probe, next to `producer.failure`. The listener sets it when a fatal error stops it from reading.
 
-The [rpc example](https://github.com/Jarv1s10/potik/tree/dev/examples/rpc) runs an API with several replicas and its responder.
+The [rpc example](https://github.com/Jarv1s10/potik/tree/main/examples/rpc) runs an API with several replicas and its responder.
