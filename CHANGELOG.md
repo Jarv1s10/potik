@@ -2,6 +2,19 @@
 
 potik follows [Semantic Versioning](https://semver.org). Before 1.0, a minor version can break the API.
 
+## Unreleased
+
+- An output that the producer cannot take, e.g. one with an `int` key or larger than the producer's `message.max.bytes`, raises `InvalidOutputError` from the handler's call, so exception rules handle it, or its partition stops. It failed the transaction before, and so the whole run, again on every restart. A dead letter that its added headers make too large now stops its partition the same way.
+- `Producer.send()` raises `TypeError` or `ValueError` for a record with an invalid field. A header with a lone surrogate, which UTF-8 cannot encode, crashed the process before, from `send()` and from a handler's outputs. A `bytes` header name was sent as the text `b'...'`.
+- A cancellation that potik did not request, e.g. from a handler that awaits a cancelled task, stops the partition with `potik.core.UnexpectedCancellationError`, or fails the run if it does not come from a handler call. Before, the partition stopped without a failure, or the run stopped working without ending, and in both cases the health checks passed.
+- A failed transaction's error always names the first output that failed. It did not when the broker refused an output, e.g. one above its topic's `max.message.bytes`, before the transaction committed its offsets.
+- A caught-up partition commits the end of its log, past the transaction markers and aborted records that follow its last record. Before, the lag of a topic that a transactional producer writes, e.g. another potik service, never reached 0. After retention deleted all of such a topic's records while the app was stopped, its partitions stopped on the next start, although every record was handled. A service with such input now commits transactions without outputs at times, which `commit` middleware also sees.
+- A run whose event loop closes while it runs, e.g. because `asyncio.run()`'s main function returned, ends. The process hung before.
+- A partition added to a topic during a run no longer fails the run with `_UNKNOWN_PARTITION`.
+- `Config.shutdown_grace_ms` defaults to 10 seconds, so on a shutdown, handlers have that long to finish before the runtime cancels them. It was 0, which cancelled them at once, and their records ran again on the next start. To keep that, e.g. in tests that cancel a run while a handler waits, set it to 0.
+- `repr()` of a `Config` leaves out its options. It showed credentials such as `sasl.password` before.
+- A transaction no longer waits for the poll in progress to read the consumer's group metadata, which took about 13 ms of each transaction with little traffic.
+
 ## 0.4.0 (2026-11-24)
 
 - The runtime's transactional producer and `Producer` default to the `murmur2_random` partitioner, which puts a key in the same partition as the Java client and the clients that follow it, e.g. Kafka Streams and aiokafka. They used librdkafka's default, `consistent_random`, before, which hashes keys with CRC32, so a key that another client also wrote went to a different partition. Keyed records now go to different partitions than before. To keep the old partitions, set `partitioner` to `consistent_random` in `producer_options` and in a `Producer`'s `options`.
