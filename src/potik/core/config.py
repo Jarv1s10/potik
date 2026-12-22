@@ -63,7 +63,7 @@ _TRANSACTIONAL_OWNED = _PRODUCER_OWNED | {"transaction.timeout.ms", "metadata.re
 class Config:
     """Runtime limits and librdkafka client options.
 
-    The runtime owns the client settings that its guarantees depend on, e.g. `isolation.level` and `enable.auto.commit`, and the options cannot override them. Callbacks in the options, e.g. `error_cb`, run on the runtime's client threads, so they must be thread-safe functions, not coroutines.
+    The runtime owns the client settings that its guarantees depend on, e.g. `isolation.level` and `enable.auto.commit`, and the options cannot override them. A config's `repr()` leaves out the options, which may hold credentials. Callbacks in the options, e.g. `error_cb`, run on the runtime's client threads, so they must be thread-safe functions, not coroutines.
 
     The producer's `transactional.id` is `{transactional_id_prefix}-{random}`, new each run. With static membership, i.e. a `group.instance.id` in the options, it derives from the group and instance IDs instead. A restarted instance then aborts the transaction that its crashed run left open, so `read_committed` readers do not wait `transaction_timeout_ms` for it. A second live process with the same instance ID fences the first one's producer.
 
@@ -102,9 +102,9 @@ class Config:
     shutdown_grace_ms: int = 0
     max_poll_interval_ms: int = 300_000
     transactional_id_prefix: str = "potik"
-    options: Mapping[str, Any] = field(default_factory=dict)
-    consumer_options: Mapping[str, Any] = field(default_factory=dict)
-    producer_options: Mapping[str, Any] = field(default_factory=dict)
+    options: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    consumer_options: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    producer_options: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if not self.bootstrap_servers or not self.group_id or not self.transactional_id_prefix:
