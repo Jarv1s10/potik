@@ -2,7 +2,7 @@
 
 potik follows [Semantic Versioning](https://semver.org). Before 1.0, a minor version can break the API.
 
-## Unreleased
+## 0.5.0 (2026-12-22)
 
 - An output that the producer cannot take, e.g. one with an `int` key or larger than the producer's `message.max.bytes`, raises `InvalidOutputError` from the handler's call, so exception rules handle it, or its partition stops. It failed the transaction before, and so the whole run, again on every restart. A dead letter that its added headers make too large now stops its partition the same way.
 - `Producer.send()` raises `TypeError` or `ValueError` for a record with an invalid field. A header with a lone surrogate, which UTF-8 cannot encode, crashed the process before, from `send()` and from a handler's outputs. A `bytes` header name was sent as the text `b'...'`.
