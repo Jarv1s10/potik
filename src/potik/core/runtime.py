@@ -17,7 +17,7 @@ from potik.core import health
 from potik.core.committer import Committer
 from potik.core.config import Config
 from potik.core.consumer import ConsumerThread, _committed, _watermarks
-from potik.core.errors import PartitionsLostError
+from potik.core.errors import PartitionsLostError, UnexpectedCancellationError
 from potik.core.middleware import (
     BaseMiddleware,
     RunScope,
@@ -27,7 +27,7 @@ from potik.core.middleware import (
     _middleware_tuple,
 )
 from potik.core.offsets import OffsetContext, _resolve_offset
-from potik.core.partitions import Fetch, Partition, Partitions
+from potik.core.partitions import Fetch, Partition, Partitions, _cancel_requested
 from potik.core.topics import _validate_topics
 from potik.core.types import RecordHandler, RuntimeStatus
 
@@ -215,6 +215,13 @@ class Runtime:
         async def guarded() -> None:
             try:
                 await function()
+            except anyio.get_cancelled_exc_class() as exc:
+                if _cancel_requested():
+                    raise
+                # Raised as it is, it would cancel the run's other tasks without failing the run.
+                error = UnexpectedCancellationError("a run's task raised a cancellation that potik did not request")
+                error.__cause__ = exc
+                self._fail(error)
             except Exception as error:  # noqa: BLE001 -- run() raises the first failure
                 self._fail(error)
 

@@ -6,6 +6,7 @@ __all__ = [
     "PartitionsLostError",
     "PermanentError",
     "PotikError",
+    "UnexpectedCancellationError",
 ]
 
 
@@ -41,4 +42,11 @@ class PartitionsLostError(PotikError):
     """Raised when the consumer loses partitions without a revocation, so another member may already own them.
 
     It happens e.g. when the consumer misses its heartbeats. The error fails the run, which commits nothing more.
+    """
+
+
+class UnexpectedCancellationError(PotikError):
+    """Raised in place of a cancellation that potik did not request, e.g. from awaiting a task that something else cancelled.
+
+    From a handler call, it stops the partition, or fails the run (see `Config.stop_failed_partitions`). From anywhere else in a run, e.g. `commit` middleware, it fails the run. Exception rules do not see it, because they handle only `Exception`s, as `except Exception` does. To retry or recover, catch the cancellation in the handler, where it awaits the task.
     """

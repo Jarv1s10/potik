@@ -4,7 +4,14 @@ It works without the typed layer: a handler takes a raw `ConsumerRecord` and ret
 """
 
 from potik.core.config import Config
-from potik.core.errors import InvalidOffsetError, InvalidOutputError, PartitionsLostError, PermanentError, PotikError
+from potik.core.errors import (
+    InvalidOffsetError,
+    InvalidOutputError,
+    PartitionsLostError,
+    PermanentError,
+    PotikError,
+    UnexpectedCancellationError,
+)
 from potik.core.middleware import BaseMiddleware, ProducerScope, RunScope
 from potik.core.offsets import (
     OffsetContext,
@@ -53,6 +60,7 @@ __all__ = [
     "Runtime",
     "RuntimeStatus",
     "Transaction",
+    "UnexpectedCancellationError",
     "resume_or_earliest",
     "resume_or_fail",
     "resume_or_latest",

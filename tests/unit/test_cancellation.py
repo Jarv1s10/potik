@@ -1,13 +1,26 @@
 """Runtime behavior that needs no broker, driven through the runtime's own rebalance and failure paths."""
 
+import asyncio
+import threading
 from collections.abc import Sequence
 
 import anyio
 import pytest
 from confluent_kafka import Message, TopicPartition
 
-from potik.core import Config, ConsumerRecord, ProducerRecord, Runtime
+from potik.core import (
+    BaseMiddleware,
+    Config,
+    ConsumerRecord,
+    Producer,
+    ProducerRecord,
+    Runtime,
+    Transaction,
+    UnexpectedCancellationError,
+)
+from potik.core.consumer import ConsumerThread
 from potik.core.partitions import Partition, Partitions
+from potik.testing import MockCluster
 
 pytestmark = pytest.mark.anyio
 
@@ -103,6 +116,69 @@ async def test_a_failed_handler_call_leaves_no_call_in_flight() -> None:
     with pytest.raises(ValueError, match="poison"):
         await partition.run(handler, FakeCommitter())  # ty: ignore[invalid-argument-type]
     assert not partition.running
+
+
+async def await_a_cancelled_task() -> None:
+    """Raise the cancellation of another task, as code does that awaits a task that something else cancelled."""
+    task = asyncio.create_task(asyncio.sleep(10))
+    await asyncio.sleep(0)
+    task.cancel()
+    await task
+
+
+@pytest.mark.parametrize("key_concurrency", [None, {"t": 10}], ids=["sequential", "by key"])
+async def test_a_handler_that_raises_a_cancellation_of_its_own_fails_its_partition(key_concurrency) -> None:
+    """Raised as it is, the cancellation would end the partition's task without a failure."""
+
+    async def handler(record: ConsumerRecord) -> Sequence[ProducerRecord]:
+        if record.offset() == 1:
+            await await_a_cancelled_task()
+        return []
+
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency=key_concurrency)
+    (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
+    partitions.buffer([Message(topic="t", partition=0, offset=offset, key=b"%d" % offset) for offset in range(3)])
+    committer = FakeCommitter()
+    with anyio.fail_after(5), pytest.raises(UnexpectedCancellationError) as raised:
+        await partition.run(handler, committer)  # ty: ignore[invalid-argument-type]
+    assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+    assert committer.added == [(("t", 0), 1)]
+
+
+async def test_a_cancellation_that_potik_did_not_request_fails_the_run() -> None:
+    """Raised as it is, it would cancel the run's tasks, and leave a run that neither fails nor stops."""
+
+    class Cancelling(BaseMiddleware):
+        async def commit(self, transaction: Transaction, call_next) -> None:
+            await call_next(transaction)
+            await await_a_cancelled_task()
+
+    async def handler(record: ConsumerRecord) -> Sequence[ProducerRecord]:
+        return []
+
+    with MockCluster() as cluster:
+        cluster.create_topic("t")
+        config = cluster.config(Config(bootstrap_servers="kafka:9092", group_id="g"))
+        runtime = Runtime(config, ["t"], handler, middleware=[Cancelling()])
+        async with Producer(cluster.bootstrap_servers) as producer:
+            await producer.send(ProducerRecord("t", b"k", b"v"))
+        with anyio.fail_after(20), pytest.raises(UnexpectedCancellationError):
+            await runtime.run(handle_signals=False)
+    assert runtime.liveness() == "run failed with UnexpectedCancellationError"
+
+
+async def test_a_call_that_asyncio_cancels_leaves_the_consumer_thread_running() -> None:
+    """asyncio cancels every task when its loop closes, past any shield. The run must still close its consumer, or it never ends."""
+    consumer = ConsumerThread({"bootstrap.servers": "localhost:1", "group.id": "g", "log_level": 0})
+    release = threading.Event()
+    cancelled = asyncio.create_task(consumer.call(lambda _: release.wait()))
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    await asyncio.wait({cancelled})
+    release.set()
+    closing = asyncio.create_task(consumer.close())
+    await asyncio.wait({closing}, timeout=5)  # Not a cancel scope, which the call's shield would hold off.
+    assert closing.done()
 
 
 async def test_a_final_commit_that_hangs_fails_the_shutdown() -> None:
