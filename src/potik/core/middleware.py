@@ -5,12 +5,12 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mappi
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, cast
+from typing import Any
 
 import anyio
 
-from potik.core.config import Config
-from potik.core.errors import InvalidOutputError
+from potik.core.config import _MAX_MESSAGE_BYTES, Config
+from potik.core.outputs import _check_outputs
 from potik.core.types import (
     ConsumerRecord,
     Delivery,
@@ -119,23 +119,12 @@ def _chain(middleware: Iterable[BaseMiddleware], stage: str, inner: _Stage) -> _
     return inner
 
 
-def _check_outputs(outputs: object, source: str) -> None:
-    """Raise `InvalidOutputError` unless `outputs`, which `source` returned, is a list or tuple of `ProducerRecord`s."""
-    if isinstance(outputs, ProducerRecord):  # A tuple itself, so checked first.
-        raise InvalidOutputError(f"{source} returned a ProducerRecord, not a list or tuple of them, e.g. [record]")
-    if not isinstance(outputs, (list, tuple)):
-        raise InvalidOutputError(f"{source} returned {type(outputs).__name__}, not a list or tuple of ProducerRecords")
-    for output in cast(Sequence[object], outputs):
-        if not isinstance(output, ProducerRecord):
-            raise InvalidOutputError(f"{source} returned a {type(output).__name__} in its list, not a ProducerRecord")
-
-
-def _checked(handler: RecordHandler, source: str) -> RecordHandler:
+def _checked(handler: RecordHandler, source: str, max_message_bytes: int = _MAX_MESSAGE_BYTES) -> RecordHandler:
     """Check `handler`'s outputs where it returns, so that the middleware around it sees an invalid result as its failure."""
 
     async def handle(record: ConsumerRecord) -> Sequence[ProducerRecord]:
         outputs = await handler(record)
-        _check_outputs(outputs, source)
+        _check_outputs(outputs, source, max_message_bytes)
         return outputs
 
     return handle

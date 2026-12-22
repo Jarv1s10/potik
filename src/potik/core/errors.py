@@ -24,9 +24,9 @@ class PermanentError(Exception):
 
 
 class InvalidOutputError(PotikError, PermanentError):
-    """Raised when a handler returns something other than a list or tuple of `ProducerRecord`s.
+    """Raised when a handler returns something other than a list or tuple of `ProducerRecord`s that the producer can take.
 
-    A core handler that returns a single record raises it, for example. It comes from the handler call, so exception rules see it like any other handler exception. To stop the partition instead of letting a catch-all rule handle it, put `on(InvalidOutputError, reraise())` before that rule.
+    A core handler that returns a single record raises it, for example, and so does an output with an `int` key, or one larger than the producer's `message.max.bytes`. It comes from the handler call, so exception rules see it like any other handler exception. To stop the partition instead of letting a catch-all rule handle it, put `on(InvalidOutputError, reraise())` before that rule.
     """
 
 

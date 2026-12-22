@@ -27,6 +27,8 @@ _CONSUMER_DEFAULTS = {
 _CLIENT_DEFAULTS = {"reconnect.backoff.max.ms": 1000, "allow.auto.create.topics": False}
 # librdkafka hashes keys with CRC32, unlike the Java client and the clients that follow it, e.g. Kafka Streams and aiokafka, which hash with murmur2. A key that two producers hash differently lands in two partitions, so hash as the Java client does.
 _PRODUCER_DEFAULTS = {"partitioner": "murmur2_random"}
+# librdkafka's default message.max.bytes.
+_MAX_MESSAGE_BYTES = 1_000_000
 
 # Client options the runtime's correctness depends on.
 _CONSUMER_OWNED = frozenset(
@@ -147,6 +149,10 @@ class Config:
     def client_config(self) -> dict[str, Any]:
         """Return librdkafka options to connect a client of your own to the cluster, e.g. an `AdminClient`."""
         return _client_config(self.bootstrap_servers, self.options)
+
+    def _max_message_bytes(self) -> int:
+        """Return the largest message that the runtime's producer takes."""
+        return int({**self.options, **self.producer_options}.get("message.max.bytes", _MAX_MESSAGE_BYTES))
 
     def _consumer_config(self) -> dict[str, Any]:
         return {

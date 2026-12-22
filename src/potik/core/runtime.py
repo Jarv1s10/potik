@@ -55,7 +55,7 @@ class Runtime:
     Args:
         config: The runtime limits and client options.
         topics: The names of the topics to subscribe to.
-        handler: Returns the outputs of one record of any of `topics`, as a list or tuple of `ProducerRecord`s. Any other result raises `InvalidOutputError` from the handler call, so middleware handles it like any other handler exception.
+        handler: Returns the outputs of one record of any of `topics`, as a list or tuple of `ProducerRecord`s. Any other result, or a record that the producer cannot take, e.g. one larger than its `message.max.bytes`, raises `InvalidOutputError` from the handler call, so middleware handles it like any other handler exception.
         middleware: Middleware instances, outermost first (see `BaseMiddleware`). Put a `TopicCheckMiddleware` first to check that the topics exist before the run starts, and a `ConcurrencyMiddleware` last to limit concurrent handler calls.
         key_concurrency: The topics whose records run concurrently by key, each with the maximum number of its keys whose records run at once, across its partitions. While keys wait for their turn, a key with more records takes turns with them, so that every partition makes progress. Records with the same key run one at a time, in offset order, and records with other keys run concurrently. All records with a null key count as one key. A key is in progress while its records run, including their retries' backoff, so the limit is not a pool of handler calls: limit those with a `ConcurrencyMiddleware`. A record that finishes before an earlier record of its partition waits for it, with its outputs, so that the committed offset never skips an unfinished record. Records count toward `Config.max_buffered_bytes` until they go to a transaction, so a slow record pauses its partition once the finished records behind it fill the partition's share. A handler failure stops the partition at the lowest failed record, cancels the running records above it, and lets the records below it run, unless `Config.stop_failed_partitions` is off, in which case it cancels them all and fails the run. The records of other topics run one at a time per partition.
 
@@ -84,9 +84,11 @@ class Runtime:
             if type(limit) is not int or limit < 1:
                 raise ValueError(f"the key concurrency of topic {topic!r} must be a positive integer, got {limit!r}")
         self._middleware = _middleware_tuple(middleware)
-        # Middleware may replace the handler's outputs, so the chain checks them again.
-        chain = cast(RecordHandler, _chain(self._middleware, "handle", _checked(handler, "the handler")))
-        self._handler = _checked(chain, "handle middleware")
+        max_message_bytes = config._max_message_bytes()
+        checked = _checked(handler, "the handler", max_message_bytes)
+        chain = cast(RecordHandler, _chain(self._middleware, "handle", checked))
+        # Middleware may replace the handler's outputs, so check them again.
+        self._handler = chain if chain is checked else _checked(chain, "handle middleware", max_message_bytes)
         self._started = False
         self._rebalance_timeout = config.rebalance_timeout_ms / 1000
         self._consumer: ConsumerThread | None = None
