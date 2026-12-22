@@ -59,6 +59,14 @@ async def test_an_undelivered_send_raises() -> None:
     assert producer.failure is None  # A timeout is not fatal.
 
 
+async def test_a_record_that_the_client_cannot_take_fails_its_send() -> None:
+    async with Producer(UNREACHABLE, options=TIMEOUT) as producer:
+        with pytest.raises(TypeError, match="the key must be bytes or None, not int"):
+            await producer.send(ProducerRecord("orders", 1, b"v"))  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValueError, match="surrogates not allowed"):  # It crashed the process in confluent-kafka.
+            await producer.send(ProducerRecord("orders", b"k", b"v", [("a", "\ud800")]))
+
+
 async def test_exit_waits_for_and_raises_an_abandoned_send() -> None:
     """A cancelled send stays queued, so the exit waits for its report, and raises the failure nobody saw."""
     with pytest.raises(KafkaException) as raised:

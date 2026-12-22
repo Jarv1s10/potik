@@ -98,7 +98,7 @@ class Router:
         - A parameter annotated `ConsumerRecord` takes the record itself.
         - The one parameter left, if any, takes the value, as the topic's value type, or as `bytes` for the raw value.
 
-        The handler returns None, a `ProducerRecord`, or a list or tuple of them. Anything else raises `InvalidOutputError` from the handler's call.
+        The handler returns None, a `ProducerRecord`, or a list or tuple of them. Anything else, or a record that the producer cannot take, e.g. one larger than its `message.max.bytes`, raises `InvalidOutputError` from the handler's call.
 
         Args:
             topic: The handled topic, as a `Topic`, or the name of a topic of `bytes` values and `str` keys.

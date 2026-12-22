@@ -125,7 +125,7 @@ class SwallowsRunFailure(BaseMiddleware):
         (SkipsCommit, "returned without calling call_next", [-1]),
         (ChangesOffsets, "must not change a transaction's offsets", [-1]),
         (ClearsOffsets, "has no attribute 'clear'", [-1]),
-        # A 2MB output fails its transaction after the start position commits. The middleware cannot hide the failure.
+        # The broker refuses a 2MB output, which fails its transaction after the start position commits. The middleware cannot hide the failure.
         (SwallowsCommitFailure, "MSG_SIZE_TOO_LARGE", [0]),
         (SwallowsRunFailure, "MSG_SIZE_TOO_LARGE", [0]),
     ],
@@ -137,7 +137,11 @@ async def test_middleware_cannot_break_a_stage(workload, middleware, error, comm
     async def oversize(record) -> bytes:
         return b"x" * 2_000_000
 
-    runtime = work.typed(oversize, middleware=[middleware()])
+    runtime = work.typed(
+        oversize,
+        middleware=[middleware()],
+        producer_options={"message.max.bytes": 3_000_000},  # Above the broker's limit.
+    )
     with pytest.raises((RuntimeError, AttributeError, KafkaException), match=error):
         await runtime.run(handle_signals=False)
     assert work.committed() == committed

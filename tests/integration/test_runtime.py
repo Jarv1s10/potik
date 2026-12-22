@@ -162,6 +162,25 @@ async def test_invalid_result_fails_inside_the_middleware(workload) -> None:
     assert len(work.outputs()) == 9
 
 
+async def test_a_transaction_that_an_output_fails_before_its_commit_names_the_output(workload, monkeypatch) -> None:
+    """The refusal can purge the offsets request, and that request's error does not say why."""
+
+    class SlowProducer(Producer):
+        def send_offsets_to_transaction(self, *args) -> None:
+            self.flush(5)  # Until the broker refuses the output.
+            super().send_offsets_to_transaction(*args)
+
+    monkeypatch.setattr(committer, "Producer", SlowProducer)
+    work = workload(1, 1)
+
+    async def oversize(record: ConsumerRecord) -> bytes:
+        return b"x" * 2_000_000
+
+    runtime = work.runtime(oversize, producer_options={"message.max.bytes": 3_000_000})  # Above the broker's limit.
+    with pytest.raises(KafkaException, match="first failed delivery: .*MSG_SIZE_TOO_LARGE"):
+        await runtime.run(handle_signals=False)
+
+
 async def test_a_committed_offset_out_of_the_log_stops_its_partition(workload) -> None:
     """Retention deleted the records past partition 0's committed offset, so fetching it fails. The others carry on."""
     work = workload(2, 200)

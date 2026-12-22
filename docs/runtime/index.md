@@ -28,7 +28,7 @@ A stopped partition doesn't fail the [health checks](production.md#health-checks
 
 Set `Config(stop_failed_partitions=False)` to stop the whole app on the first handler error or unreadable partition instead.
 
-A transaction that fails stops the whole app, and its records run again after the restart. An output larger than the producer's `message.max.bytes` or its topic's `max.message.bytes` fails every transaction it is in, on every restart, because the handler already returned and no exception rule sees the error. Check the size of large outputs in the handler, where a rule can handle the error.
+A transaction that fails stops the whole app, and its records run again after the restart. An output that Kafka refuses fails every transaction it is in, on every restart, because the handler already returned and no exception rule sees the error. This happens when a record is larger than its topic's `max.message.bytes`, or names a partition that its topic doesn't have. Keep the producer's `message.max.bytes` at or below the limit of every output topic. An output larger than that fails its handler call instead, where a rule can handle the error.
 
 To retry a failed handler, or to write its record to a dead letter topic, add [exception rules](../middleware/exceptions.md).
 

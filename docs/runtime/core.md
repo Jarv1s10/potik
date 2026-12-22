@@ -56,7 +56,7 @@ anyio.run(runtime.run)
 
 A runtime subscribes to the topics that you pass and calls one handler for every record. A service with several topics dispatches on `record.topic()` itself.
 
-The handler returns a list or tuple of records, which may be empty. Any other result raises `InvalidOutputError` from the handler's call, so exception rules handle it like any other handler failure.
+The handler returns a list or tuple of records, which may be empty. Any other result, or a record that the producer can't take, e.g. one larger than its `message.max.bytes`, raises `InvalidOutputError` from the handler's call, so exception rules handle it like any other handler failure.
 
 ## Middleware
 

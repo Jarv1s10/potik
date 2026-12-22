@@ -165,6 +165,9 @@ class Committer:
                 await anyio.to_thread.run_sync(self._transact, outputs, offsets, metadata, limiter=self._thread)
                 break
             except KafkaException as exc:
+                # The error itself need not name it, e.g. when the refusal of an output purges the offsets request.
+                if self._delivery_error is not None:
+                    exc.add_note(f"first failed delivery: {self._delivery_error}")
                 # An error that requires an abort, e.g. a stale epoch, left nothing committed, because _transact aborted the transaction. The abort also bumps the producer epoch when the error requires it, e.g. for the sequence gap that the outputs of an aborted attempt leave.
                 if attempt == _COMMIT_ATTEMPTS or not exc.args[0].txn_requires_abort():
                     raise
@@ -173,7 +176,7 @@ class Committer:
 
     def _transact(self, outputs: Sequence[ProducerRecord], offsets: list[TopicPartition], metadata: bytes) -> None:
         producer = self._producer
-        # A failed commit notes the first failed delivery of its own attempt, not of an attempt aborted before it.
+        # A failed transaction notes the first failed delivery of its own attempt, not of an attempt aborted before it.
         self._delivery_error = None
         producer.begin_transaction()
         self._in_transaction = True
@@ -196,9 +199,6 @@ class Committer:
             # Without a timeout, librdkafka 2.16.0 waits for the commit and the abort forever, e.g. for a coordinator that it cannot find after a broker outage, though its docs promise the rest of the transaction timeout. A timeout leaves the transaction in progress, so it fails the run.
             producer.commit_transaction(self._timeout)
         except KafkaException as exc:
-            # Noted first, so that the note survives an abort that raises. Its error then chains this one.
-            if self._delivery_error is not None:
-                exc.add_note(f"first failed delivery: {self._delivery_error}")
             # Abort only a commit known to have failed. Leave an unknown outcome to the coordinator, and never retry or abort it.
             if exc.args[0].txn_requires_abort():
                 self._abort()

@@ -66,7 +66,7 @@ on(Exception, dead_letter(dead_letters, headers=without_message))
 
 ## Errors that retrying can't fix
 
-`retry()` and `retry_forever()` leave any `PermanentError` to the next rule, because the same record would fail the same way again. `DecodeError` and `EncodeError` are permanent. So is `InvalidOutputError`, which a handler raises when it returns anything but output records. Subclass `PermanentError` for your own errors of this kind.
+`retry()` and `retry_forever()` leave any `PermanentError` to the next rule, because the same record would fail the same way again. `DecodeError` and `EncodeError` are permanent. So is `InvalidOutputError`, which a handler raises when it returns anything but output records, or a record that the producer can't take, e.g. one larger than its `message.max.bytes`. Subclass `PermanentError` for your own errors of this kind.
 
 To stop the partition on an error that a later rule would handle, put `reraise()` before that rule. It works like a bare `raise` before `except Exception:`:
 

@@ -16,6 +16,7 @@ from confluent_kafka import KafkaError, KafkaException, Message
 
 from potik.core.config import _PRODUCER_OWNED, Config, _client_config, _producer_options
 from potik.core.middleware import BaseMiddleware, ProducerScope, _chain, _enter_lifespans, _middleware_tuple
+from potik.core.outputs import _message_bytes
 from potik.core.types import Delivery, ProducerRecord, RecordSender
 
 __all__ = [
@@ -118,6 +119,8 @@ class Producer:
         Raises:
             KafkaException: If the record was not delivered, or the producer has failed.
             RuntimeError: If the producer is not entered.
+            TypeError: If a field of the record has the wrong type.
+            ValueError: If the topic's name is invalid, a number is out of range, or UTF-8 cannot encode a header.
         """
         if self._send is None:
             raise RuntimeError("enter the producer with async with before sending")
@@ -196,6 +199,7 @@ class Producer:
         if (client := self._client) is None:
             raise RuntimeError("the producer is closed")
         topic, key, value, headers, partition, timestamp = record
+        _message_bytes(record)  # Refuses what confluent-kafka cannot take. librdkafka checks the size.
         pending = _Pending()
         while True:
             if self._failure is not None:
