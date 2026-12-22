@@ -21,7 +21,7 @@ These are the fields you are most likely to change:
 | `offset_policy` | `resume_or_latest` | Where a partition without a committed offset starts: `resume_or_latest`, `resume_or_earliest`, or `resume_or_fail` |
 | `commit_interval_ms` | 100 | Minimum time between transactions, unless a batch is full |
 | `commit_batch_size` | 1000 | Records per transaction |
-| `shutdown_grace_ms` | 0 | How long running handlers may finish on shutdown before the runtime cancels them |
+| `shutdown_grace_ms` | 10000 | How long running handlers may finish on shutdown before the runtime cancels them |
 | `revocation_grace_ms` | 0 | The same, for partitions that move to another instance |
 | `stop_failed_partitions` | `True` | Whether a failure stops only its partition, or the whole run |
 

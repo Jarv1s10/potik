@@ -78,7 +78,7 @@ class Config:
         transaction_timeout_ms: The producer's `transaction.timeout.ms`, after which the broker aborts an open transaction. It also limits each commit and abort, so a broker outage longer than it fails the run, at the latest once a broker returns. At least 1000.
         rebalance_timeout_ms: The longest that the runtime may take to handle an assignment or a revocation, including the revoked partitions' grace period and final commit. Exceeding it fails the run. Must be less than `max_poll_interval_ms`.
         revocation_grace_ms: How long in-flight handlers of revoked partitions may run before the runtime cancels them. Their records run again on the partitions' next owner. The default, 0, cancels them at once. Must be less than `rebalance_timeout_ms`.
-        shutdown_grace_ms: How long in-flight handlers may run on shutdown before the runtime cancels them. The default, 0, cancels them at once. Plus `rebalance_timeout_ms`, it limits the whole shutdown, including the final commit, and must be less than `max_poll_interval_ms`.
+        shutdown_grace_ms: How long in-flight handlers may run on shutdown before the runtime cancels them. 0 cancels them at once. Plus `rebalance_timeout_ms`, it limits the whole shutdown, including the final commit, and must be less than `max_poll_interval_ms`.
         max_poll_interval_ms: The consumer's `max.poll.interval.ms`. The runtime keeps polling while handlers run, so handlers may take longer than this.
         transactional_id_prefix: The start of the producer's `transactional.id`. Give each app its own, so that its ACL on the prefixed `TransactionalId` resource covers no other app's IDs.
         options: librdkafka options of both clients, e.g. for the connection, TLS, SASL, OAuth, `client.id`, or logging.
@@ -99,7 +99,7 @@ class Config:
     transaction_timeout_ms: int = 10_000
     rebalance_timeout_ms: int = 60_000
     revocation_grace_ms: int = 0
-    shutdown_grace_ms: int = 0
+    shutdown_grace_ms: int = 10_000
     max_poll_interval_ms: int = 300_000
     transactional_id_prefix: str = "potik"
     options: Mapping[str, Any] = field(default_factory=dict)
