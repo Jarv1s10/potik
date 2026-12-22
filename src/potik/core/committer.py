@@ -159,8 +159,8 @@ class Committer:
             raise RuntimeError("commit middleware must not change a transaction's offsets")
         outputs = transaction.outputs
         for attempt in range(1, _COMMIT_ATTEMPTS + 1):
-            # Read the group metadata right before the transaction. The batch holds only owned partitions' offsets, because a revocation commits its partitions' work before it completes. The coordinator rejects a stale epoch, including one bumped by an unrelated assignment change (KIP-848) while this transaction was in preparation. The coordinator checks only the epoch, never which partitions the member owns. A repeat is safe only because a fenced member keeps its stale epoch: librdkafka rejoins with a new one only after the poller serves the lost partitions, which stops the run. During a drain, nothing polls, so the member stays fenced and the coordinator rejects every repeat (tests/integration/test_fencing.py).
-            metadata: bytes = await self._consumer.call(lambda consumer: consumer.consumer_group_metadata())
+            # The metadata of the last poll, so that the transaction does not wait for the next one. A repeat reads it anew. The batch holds only owned partitions' offsets, because a revocation commits its partitions' work before it completes. The coordinator rejects a stale epoch, including one bumped by an unrelated assignment change (KIP-848) since that poll. The coordinator checks only the epoch, never which partitions the member owns. A repeat is safe only because a fenced member keeps its stale epoch: librdkafka rejoins with a new one only after the poller serves the lost partitions, which stops the run. During a drain, nothing polls, so the member stays fenced and the coordinator rejects every repeat (tests/integration/test_fencing.py).
+            metadata = await self._consumer.group_metadata(fresh=attempt > 1)
             try:
                 await anyio.to_thread.run_sync(self._transact, outputs, offsets, metadata, limiter=self._thread)
                 break

@@ -37,8 +37,6 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# The longest a queued consumer call waits for a poll to return.
-_POLL_SLICE = 0.01
 # Whether a run handles signals. Only the receiver installed last gets them, so a second one would leave the first run running.
 _handling_signals = False
 
@@ -325,6 +323,7 @@ class Runtime:
                         exc_info=partition.failure,
                     )
         finally:
+            consumer.polled_group_metadata = None  # Nothing refreshes it anymore.
             self._poll_exited.set()
 
     def _fetch(self, consumer: Consumer, *, fetch: Fetch) -> list[Message]:
@@ -336,13 +335,12 @@ class Runtime:
         partitions = self._partitions
         records = consumer.consume(partitions.fetch_size, 0)
         if not records and fetch.timeout:
-            # consume() waits for a full batch. Block only for the first record, in short slices, so queued consumer calls do not wait for the poll.
-            assert self._consumer is not None
-            deadline = time.monotonic() + fetch.timeout
-            while not records and not self._consumer.has_calls() and (remaining := deadline - time.monotonic()) > 0:
-                records = consumer.consume(1, min(_POLL_SLICE, remaining))
+            # consume() waits for a full batch, so block only for the first record.
+            records = consumer.consume(1, fetch.timeout)
             if records and partitions.fetch_size > 1:
                 records += consumer.consume(partitions.fetch_size - 1, 0)
+        assert self._consumer is not None
+        self._consumer.polled_group_metadata = consumer.consumer_group_metadata()
         return records
 
     async def _run_partition(self, partition: Partition) -> None:

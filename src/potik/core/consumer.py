@@ -34,12 +34,14 @@ class ConsumerThread:
 
     The client blocks calls from other threads while one polls, and runs rebalance callbacks inside the poll. So the consumer is never exposed. Instead, the event loop passes functions of it to `call()`. A rebalance callback that waits for the event loop keeps running queued calls, so the loop's work may call the consumer too, as long as it does not wait for a poll.
 
-    A long poll must return early when `has_calls()` is true, or queued calls wait for it.
+    A call waits for the poll in progress. So that transactions need not, each poll leaves the group metadata in `polled_group_metadata`.
     """
 
     def __init__(self, config: dict[str, Any]) -> None:
         self._consumer = Consumer(config)
         self._loop = asyncio.get_running_loop()
+        # As of the last poll, or None if it may be older than the assignment, or nothing polls.
+        self.polled_group_metadata: bytes | None = None
         self._calls: SimpleQueue[_Call | None] = SimpleQueue()  # None ends the thread
         threading.Thread(target=self._serve, name="potik-consumer", daemon=True).start()
 
@@ -61,14 +63,12 @@ class ConsumerThread:
             result = await asyncio.wrap_future(future)
         return result
 
-    def has_calls(self) -> bool:
-        return not self._calls.empty()
-
     def run_on_loop[*Ts](self, function: Callable[[*Ts], Coroutine[Any, Any, object]], *args: *Ts) -> None:
         """Run `function(*args)` on the event loop, from a rebalance callback.
 
         Runs queued calls until it finishes, then raises its exception, if any.
         """
+        self.polled_group_metadata = None  # The rebalance changes it, and calls do not wait for a poll here.
         future = asyncio.run_coroutine_threadsafe(function(*args), self._loop)
         future.add_done_callback(lambda _: self._calls.put(_wake))
         while not future.done():
@@ -76,6 +76,13 @@ class ConsumerThread:
             assert run is not None  # None comes only after close(), whose callbacks never wait for the loop.
             run(self._consumer)
         future.result()
+
+    async def group_metadata(self, *, fresh: bool) -> bytes:
+        """Return the group metadata of the last poll, or if `fresh` or there is none, read it on the consumer thread."""
+        polled = self.polled_group_metadata
+        if polled is not None and not fresh:
+            return polled
+        return await self.call(lambda consumer: consumer.consumer_group_metadata())
 
     async def close(self) -> None:
         """Close the consumer, leaving the group, and end the thread."""
