@@ -76,7 +76,7 @@ async def test_handler_ignoring_cancellation_fails_the_shutdown(workload) -> Non
         with anyio.CancelScope(shield=True):
             await anyio.sleep(3)
 
-    runtime = work.runtime(handler, rebalance_timeout_ms=1000)
+    runtime = work.runtime(handler, rebalance_timeout_ms=1000, shutdown_grace_ms=0)
     with pytest.raises(TimeoutError, match="cancelled handlers did not stop within rebalance_timeout_ms"):
         await runtime.run()
     assert isinstance(runtime.status().failure, TimeoutError)
@@ -201,7 +201,7 @@ async def test_records_that_finish_before_an_earlier_one_of_their_partition_comm
             await anyio.sleep_forever()
         handled += 1
 
-    runtime = work.runtime(handler, key_concurrency=40)
+    runtime = work.runtime(handler, key_concurrency=40, shutdown_grace_ms=0)
     async with anyio.create_task_group() as tasks:
         await tasks.start(partial(runtime.run, handle_signals=False))
         with anyio.fail_after(30):
