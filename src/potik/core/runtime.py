@@ -314,7 +314,7 @@ class Runtime:
 
     async def _poll(self) -> None:
         consumer = self._consumer
-        assert consumer is not None
+        assert consumer is not None and self._committer is not None
         try:
             while not self._stopping:
                 fetch = await self._partitions.next_fetch()
@@ -324,7 +324,10 @@ class Runtime:
                 self._polled_at = time.monotonic()
                 if self._stopping:
                     return
-                for partition in self._partitions.buffer(records):
+                stopped, ended = self._partitions.buffer(records)
+                for partition in ended:
+                    self._committer.add((partition.topic, partition.partition), partition.next_offset, ())
+                for partition in stopped:
                     logger.error(
                         "Stopped %s[%s] after a fetch error. Fix the cause, then restart.",
                         partition.topic,

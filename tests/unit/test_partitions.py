@@ -1,9 +1,13 @@
 """Flow control of the assigned partitions' buffers, driven as the poller and the rebalance callbacks drive it."""
 
+from collections.abc import Sequence
+from contextlib import suppress
+
 import anyio
 import pytest
 from confluent_kafka import OFFSET_INVALID, KafkaError, KafkaException, Message, TopicPartition
 
+from potik.core import ConsumerRecord, ProducerRecord
 from potik.core.partitions import POLL_TIMEOUT, Fetch, Partition, Partitions, _record_bytes
 
 pytestmark = pytest.mark.anyio
@@ -156,14 +160,98 @@ async def test_a_fetch_error_of_an_assigned_partition_stops_only_it() -> None:
     partitions = Partitions(max_buffered_bytes=BUDGET)
     zero, one = partitions.assign([tp(0), tp(1)]).partitions
     error = Message(topic="t", partition=0, offset=2, error=KafkaError(KafkaError._AUTO_OFFSET_RESET))
-    assert partitions.buffer([*records(0, 2), error, *records(0, 5)[3:], *records(1, 3)]) == [zero]
+    assert partitions.buffer([*records(0, 2), error, *records(0, 5)[3:], *records(1, 3)]) == ([zero], [])
     assert isinstance(zero.failure, KafkaException)
     assert zero.failure.args[0].code() == KafkaError._AUTO_OFFSET_RESET
     assert zero.failure.__notes__ == ["fetching t[0]"]
     assert [record.offset() for record in zero.records] == [0, 1]
     assert (len(one.records), one.failure) == (3, None)
     assert (await promptly_fetch(partitions)).pause == [tp(0)]
-    assert partitions.buffer([error]) == []  # Stopped once.
+    assert partitions.buffer([error]) == ([], [])  # Stopped once.
+
+
+def end(partition: int, offset: int) -> Message:
+    return Message(topic="t", partition=partition, offset=offset, error=KafkaError(KafkaError._PARTITION_EOF))
+
+
+class FakeCommitter:
+    full = False
+
+    def __init__(self) -> None:
+        self.added: list[int] = []  # next offsets
+
+    def add(self, partition: tuple[str, int], next_offset: int, outputs: Sequence[ProducerRecord]) -> None:
+        self.added.append(next_offset)
+
+
+async def handle(partition: Partition, failing: int | None = None) -> list[int]:
+    """Run the partition's buffered records, of which `failing` fails, and return the next offsets that it hands over."""
+
+    async def handler(record: ConsumerRecord) -> Sequence[ProducerRecord]:
+        if record.offset() == failing:
+            raise ValueError("poison")
+        return ()
+
+    committer = FakeCommitter()
+    async with anyio.create_task_group() as tasks:
+
+        async def run() -> None:
+            with suppress(ValueError):
+                await partition.run(handler, committer)  # ty: ignore[invalid-argument-type]
+
+        tasks.start_soon(run)
+        await anyio.wait_all_tasks_blocked()
+        partition.cancel()
+    return committer.added
+
+
+async def test_an_end_past_the_committed_offset_commits_once_nothing_is_buffered() -> None:
+    """Only transaction markers or aborted records are between them."""
+    partitions = Partitions(max_buffered_bytes=BUDGET)
+    (partition,) = partitions.assign([tp(0, 3)]).partitions
+    assert partitions.buffer([end(0, 3)]) == ([], [])  # Where the partition started.
+    assert partitions.buffer([end(0, 5)]) == ([], [partition])
+    assert partition.next_offset == 5
+    assert partitions.buffer([end(0, 5)]) == ([], [])  # librdkafka reports an end again after a pause.
+
+
+@pytest.mark.parametrize("key_concurrency", [None, {"t": 10}], ids=["sequential", "by key"])
+async def test_an_end_reached_before_its_records_are_handled_commits_with_the_last_one(key_concurrency) -> None:
+    partitions = Partitions(max_buffered_bytes=BUDGET, key_concurrency=key_concurrency)
+    (partition,) = partitions.assign([tp(0, 0)]).partitions
+    assert partitions.buffer([*records(0, 3), end(0, 5)]) == ([], [])
+    assert await handle(partition) == [1, 2, 5]
+
+    partitions = Partitions(max_buffered_bytes=BUDGET, key_concurrency=key_concurrency)
+    (partition,) = partitions.assign([tp(0, 0)]).partitions
+    first, *_, last = records(0, 9)
+    partitions.buffer([first, end(0, 5), last])  # More records came after the end.
+    assert await handle(partition) == [1, 9]
+
+
+@pytest.mark.parametrize("key_concurrency", [None, {"t": 10}], ids=["sequential", "by key"])
+async def test_an_end_never_commits_past_a_record_that_failed(key_concurrency) -> None:
+    partitions = Partitions(max_buffered_bytes=BUDGET, key_concurrency=key_concurrency)
+    (partition,) = partitions.assign([tp(0, 0)]).partitions
+    partitions.buffer([*records(0, 3), end(0, 5)])
+    assert await handle(partition, failing=2) == [1, 2]
+    partitions.stop_failed(partition, ValueError("poison"))  # As the runtime does.
+    assert partitions.buffer([end(0, 5)]) == ([], [])
+
+    (partition,) = (partitions := Partitions(max_buffered_bytes=BUDGET)).assign([tp(0, 0)]).partitions
+    unreadable = Message(topic="t", partition=0, offset=2, error=KafkaError(KafkaError._BAD_MSG))
+    partitions.buffer([*records(0, 2), unreadable, end(0, 5)])
+    assert await handle(partition) == [1, 2]
+
+
+async def test_an_end_of_a_revoked_assignment_does_not_commit() -> None:
+    partitions = Partitions(max_buffered_bytes=BUDGET)
+    partitions.assign([tp(0, 0)])
+    await promptly_fetch(partitions)
+    partitions.revoke([tp(0)])
+    assert partitions.buffer([end(0, 5)]) == ([], [])
+    partitions.assign([tp(0, 0)])  # In the same fetch, so the end may be of the revoked assignment.
+    assert partitions.buffer([end(0, 5)]) == ([], [])
 
 
 async def test_other_record_errors_and_records_of_unassigned_partitions_fail_the_fetch() -> None:

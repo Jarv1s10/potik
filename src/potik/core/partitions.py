@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import anyio
-from confluent_kafka import KafkaException, Message, TopicPartition
+from confluent_kafka import KafkaError, KafkaException, Message, TopicPartition
 
 from potik.core.errors import UnexpectedCancellationError
 from potik.core.types import ConsumerRecord, PartitionStatus, ProducerRecord, RecordHandler
@@ -71,6 +71,7 @@ class Partition:
     def __init__(
         self,
         key: TopicPartition,
+        start: int,
         on_drained: Callable[[], None],
         request_resume: Callable[["Partition"], None],
         slots: anyio.Semaphore | None = None,
@@ -82,6 +83,8 @@ class Partition:
         self.records: deque[ConsumerRecord] = deque()
         self.sizes: deque[int] = deque()  # each buffered record's bytes, sized once when fetched
         self.buffered_bytes = 0  # of the records that have not gone to the committer yet
+        self.next_offset = start  # the last offset that went to the committer, or the start position
+        self._end = 0  # the last end of the partition that a fetch reached
         self.queued = 0  # records dispatched to a key in progress, which wait for their turn
         self.running: dict[int, float] = {}  # offset -> monotonic start of each running handler call, oldest first
         self.paused = False
@@ -102,6 +105,27 @@ class Partition:
         self._committing = False  # a key's task is handing records to the committer
         self._failed: tuple[_Pending, Exception] | None = None  # the lowest failed record, and its failure
         self._dispatching = anyio.CancelScope()
+
+    def reach_end(self, offset: int) -> bool:
+        """Note that a fetch reached the partition's end at `offset`, and return whether to commit `offset` now.
+
+        The end is past the last record's next offset if transaction markers or aborted records follow it. While fetched records have not gone to the committer, the last of them takes the end as its next offset instead.
+        """
+        if self.failure is not None:
+            return False  # The end is past the failed or unreadable record, which must not be skipped.
+        self._end = offset
+        if self.buffered_bytes or offset <= self.next_offset:
+            return False
+        self.next_offset = offset
+        return True
+
+    def _hand_over(self, committer: "Committer", offset: int, size: int, outputs: Sequence[ProducerRecord]) -> None:
+        """Hand the handled record at `offset`, whose earlier records have all been handed over, to the committer."""
+        self.next_offset = offset + 1
+        if self.buffered_bytes == size:  # Nothing fetched is left. After finish(), which drops records, it is 0.
+            self.next_offset = max(self.next_offset, self._end)
+        committer.add((self.topic, self.partition), self.next_offset, outputs)
+        self.release(size)
 
     def take(self) -> tuple[ConsumerRecord, int]:
         """Remove and return the next buffered record and its size. It counts toward the buffer until `release()`."""
@@ -157,8 +181,7 @@ class Partition:
                     await committer.wait_space()
             finally:
                 # Also when cancelled meanwhile. A revoked or draining partition stays assigned until its flush commits the record. After a run failure, the stopped committer commits nothing.
-                committer.add((self.topic, self.partition), cast(int, record.offset()) + 1, outputs)
-                self.release(size)
+                self._hand_over(committer, cast(int, record.offset()), size, outputs)
             if self._scope.cancel_called:
                 return  # The handler swallowed its cancellation. Start no other record.
             handled += 1
@@ -268,8 +291,7 @@ class Partition:
 
     def _commit_head(self, committer: "Committer") -> None:
         pending = self._pending.popleft()
-        committer.add((self.topic, self.partition), pending.offset + 1, cast(Sequence[ProducerRecord], pending.outputs))
-        self.release(pending.size)
+        self._hand_over(committer, pending.offset, pending.size, cast(Sequence[ProducerRecord], pending.outputs))
 
     def _fail(self, pending: _Pending, error: Exception) -> None:
         """Stop the partition at `pending`, unless a lower record failed: dispatch nothing, and cancel the records above it.
@@ -417,6 +439,7 @@ class Partitions:
                 raise RuntimeError(f"partition {key.topic}[{key.partition}] is already assigned")
             partition = Partition(
                 key,
+                position.offset,
                 self._on_drained,
                 self._request_resume,
                 self._slots.get(key.topic),
@@ -477,8 +500,8 @@ class Partitions:
         self._revoked_this_fetch.clear()
         return Fetch(pause, resume, 0 if self._fetching_idle else POLL_TIMEOUT)
 
-    def buffer(self, records: list[Message]) -> list[Partition]:
-        """Append a fetch's records to their partitions' buffers, and return the partitions that a fetch error stopped.
+    def buffer(self, records: list[Message]) -> tuple[list[Partition], list[Partition]]:
+        """Append a fetch's records to their partitions' buffers. Return the partitions that a fetch error stopped, and those whose `next_offset` moved to their end, to commit.
 
         librdkafka retries transient errors itself, e.g. leader changes and unknown topics, so a record carries only an error that needs an operator: an unauthorized topic, a position out of range or truncated, an unreadable record, or a fatal error. One of an assigned partition stops it, like a handler failure, because a restart would meet it again. Its records fetched before the error stay buffered, and those after it are dropped.
 
@@ -490,12 +513,19 @@ class Partitions:
         partitions = self._partitions
         touched: set[Partition] = set()
         stopped: list[Partition] = []
+        ended: list[Partition] = []
         topic = ""
         partition_id = -1
         buffered: Partition | None = None
         fetched_bytes = fetched = 0
         for record in records:
             if (error := record.error()) is not None:
+                if error.code() == KafkaError._PARTITION_EOF:
+                    key = TopicPartition(cast(str, record.topic()), cast(int, record.partition()))
+                    partition = None if key in self._revoked_this_fetch else partitions.get(key)
+                    if partition is not None and partition.reach_end(cast(int, record.offset())):
+                        ended.append(partition)
+                    continue
                 failure = KafkaException(error)
                 if (error_topic := record.topic()) is None or (error_partition := record.partition()) is None:
                     raise failure
@@ -538,7 +568,7 @@ class Partitions:
             partition.wake()
             if partition.buffered_bytes > partition.pause_above:
                 self._full.append(partition)
-        return stopped
+        return stopped, ended
 
     async def _relieve(self, deadline: float) -> list[TopicPartition]:
         """Return the partitions to pause, whose buffers stay above their pause threshold.

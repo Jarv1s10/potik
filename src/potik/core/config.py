@@ -163,7 +163,8 @@ class Config:
             "group.protocol": "consumer",  # KIP-848 broker-driven incremental rebalances
             "enable.auto.commit": False,
             "enable.auto.offset.store": False,
-            "enable.partition.eof": False,
+            # Tells the runtime the offset past the transaction markers at the end of a partition (ADR 0024).
+            "enable.partition.eof": True,
             "isolation.level": "read_committed",
             # Out-of-range positions fail instead of silently skipping records.
             "auto.offset.reset": "error",

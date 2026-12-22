@@ -208,6 +208,32 @@ async def test_a_committed_offset_out_of_the_log_stops_its_partition(workload) -
     assert work.committed() == [5, 100]
 
 
+async def test_transaction_markers_at_the_end_of_a_partition_are_committed(workload) -> None:
+    """Otherwise lag stays above 0, and once retention deletes the whole log, the committed offset is out of it, which stops the partition."""
+    work = workload(1, 0)
+    writer = Producer({"bootstrap.servers": work.bootstrap, "transactional.id": work.group})
+    writer.init_transactions(30)
+
+    def write(records: int, *, commit: bool = True) -> None:
+        writer.begin_transaction()
+        for _ in range(records):
+            writer.produce(work.source, b"v", b"k", 0)
+        writer.flush(30)
+        writer.commit_transaction(30) if commit else writer.abort_transaction(30)
+
+    write(5)
+    write(3, commit=False)
+    await work.run_until_committed(work.runtime(), [10])  # 8 records and 2 markers.
+    assert len(work.outputs()) == 5
+
+    # As retention does, once every record is older than retention.ms.
+    work.admin.delete_records([TopicPartition(work.source, 0, 10)])[TopicPartition(work.source, 0)].result()
+    write(1)
+    status = await work.run_until_committed(work.runtime(), [12])
+    assert status.partitions[0].failure is None
+    assert len(work.outputs()) == 6
+
+
 async def test_records_that_finish_before_an_earlier_one_of_their_partition_commit_only_after_it(workload) -> None:
     """Their outputs wait for the earlier record, so a shutdown that cancels it commits none of them, and the next run handles them again exactly once."""
     work = workload(2, 40)
