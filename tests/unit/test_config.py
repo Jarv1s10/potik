@@ -32,3 +32,11 @@ def test_producers_partition_keys_as_the_java_client_unless_told_otherwise() -> 
     config = Config(bootstrap_servers="broker:9092", group_id="g")
     assert "partitioner" not in config.client_config()
     assert "partitioner" not in config._consumer_config()
+
+
+def test_repr_leaves_out_the_options_which_may_hold_credentials() -> None:
+    secret = {"sasl.password": "hunter2"}
+    config = Config(
+        bootstrap_servers="broker:9092", group_id="g", options=secret, consumer_options=secret, producer_options=secret
+    )
+    assert "hunter2" not in repr(config)
