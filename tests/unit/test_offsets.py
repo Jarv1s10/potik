@@ -61,7 +61,7 @@ class FlakyConsumer:
 
 
 def test_reading_the_log_bounds_retries_a_lost_connection() -> None:
-    consumer = FlakyConsumer(KafkaError._TRANSPORT, KafkaError._DESTROY_BROKER)
+    consumer = FlakyConsumer(KafkaError._TRANSPORT, KafkaError._DESTROY_BROKER, KafkaError._UNKNOWN_PARTITION)
     deadline = time.monotonic() + 10
     assert _watermarks(cast(Consumer, consumer), TopicPartition("orders", 0), deadline) == (5, 9)
 
