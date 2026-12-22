@@ -1,5 +1,6 @@
 """The assigned partitions, their record buffers, the order their records run in, and the flow control that keeps each buffer within its share."""
 
+import math
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 import anyio
 from confluent_kafka import KafkaException, Message, TopicPartition
 
+from potik.core.errors import UnexpectedCancellationError
 from potik.core.types import ConsumerRecord, PartitionStatus, ProducerRecord, RecordHandler
 
 if TYPE_CHECKING:
@@ -31,6 +33,11 @@ _MAX_FETCH = 1_000_000
 def _record_bytes(record: Message) -> int:
     """Return the memory that a fetched record takes, approximately."""
     return len(record) + len(record.key() or b"") + _RECORD_OVERHEAD
+
+
+def _cancel_requested() -> bool:
+    """Return whether a cancel scope around the current code is cancelled, so a cancellation raised here is potik's own."""
+    return anyio.current_effective_deadline() == -math.inf
 
 
 def _key(position: TopicPartition) -> TopicPartition:
@@ -285,6 +292,13 @@ class Partition:
         self.running[offset] = started = time.monotonic()
         try:
             outputs = await handler(record)
+        except anyio.get_cancelled_exc_class() as exc:
+            if _cancel_requested():
+                raise
+            # Raised as it is, it would end this partition's task without a failure.
+            raise UnexpectedCancellationError(
+                "the handler call raised a cancellation that potik did not request"
+            ) from exc
         finally:
             del self.running[offset]
         self.handler_seconds += (time.monotonic() - started - self.handler_seconds) / 8

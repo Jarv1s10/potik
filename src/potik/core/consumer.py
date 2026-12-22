@@ -49,6 +49,8 @@ class ConsumerThread:
         Blocking client calls cannot be interrupted. If the awaiting task is cancelled, it still waits for the call to finish.
         """
         future: Future[T] = Future()
+        # So that asyncio cannot cancel it, e.g. when its loop closes. Setting the result of a cancelled one would end this thread.
+        future.set_running_or_notify_cancel()
 
         def run(consumer: Consumer) -> None:
             try:
