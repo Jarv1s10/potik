@@ -11,45 +11,26 @@ import anyio
 from confluent_kafka import TIMESTAMP_NOT_AVAILABLE
 
 from potik.core.errors import PermanentError
-from potik.core.middleware import BaseMiddleware
-from potik.core.topics import _validate_topic
+from potik.core.middleware import Middleware
+from potik.core.topics import validate_topic_name
 from potik.core.types import ConsumerRecord, Headers, ProducerRecord, RecordHandler
-from potik.middleware.topics import NamedTopic, _declared_topics, _topic_names
+from potik.middleware.topics import NamedTopic, declared_output_topics, topic_names
 
 try:
     from opentelemetry.trace import get_current_span
 except ImportError:  # Without the otel extra, ExceptionMiddleware records nothing on spans.
     get_current_span = None  # type: ignore[assignment]
 
-__all__ = [
-    "Backoff",
-    "Decision",
-    "ExceptionContext",
-    "ExceptionMiddleware",
-    "ExponentialBackoff",
-    "Match",
-    "Reraise",
-    "RetryAfter",
-    "Rule",
-    "dead_letter",
-    "dead_letter_headers",
-    "on",
-    "reraise",
-    "retry",
-    "retry_forever",
-    "skip",
-]
-
-type Decision = RetryAfter | Sequence[ProducerRecord] | Reraise | None
+type RuleDecision = RetryAfter | Sequence[ProducerRecord] | Reraise | None
 """What a rule returns.
 
 It returns `RetryAfter` to call the handler again, a list or tuple of records to commit as the record's outputs, `Reraise` to let the exception propagate, or None to ask the next rule.
 """
-type Rule[ExcT: Exception] = Callable[[ExceptionContext[ExcT]], Decision | Awaitable[Decision]]
-"""A sync or async function of an `ExceptionContext` that returns a `Decision`."""
-type Match[ExcT: Exception] = type[ExcT] | tuple[type[ExcT], ...] | Callable[[Exception], bool]
+type ExceptionRule[ExcT: Exception] = Callable[[HandlerFailure[ExcT]], RuleDecision | Awaitable[RuleDecision]]
+"""A sync or async function of a `HandlerFailure` that returns a `RuleDecision`."""
+type ExceptionMatch[ExcT: Exception] = type[ExcT] | tuple[type[ExcT], ...] | Callable[[Exception], bool]
 """The exceptions that `on()` applies a rule to: a type, a tuple of them as in an `except` clause, or a predicate."""
-type Backoff = Callable[[ExceptionContext[Any]], float]
+type Backoff = Callable[[HandlerFailure[Any]], float]
 """Returns the seconds to wait before the next attempt, e.g. from a `Retry-After` value that the exception carries."""
 
 _logger = logging.getLogger(__name__)
@@ -61,7 +42,7 @@ _MAX_MESSAGE = 1000
 
 
 @dataclass(frozen=True, kw_only=True)
-class ExceptionContext[ExcT: Exception]:
+class HandlerFailure[ExcT: Exception]:
     """What an exception rule decides on: the exception, the record, and the attempt.
 
     Attributes:
@@ -125,9 +106,9 @@ class ExponentialBackoff:
         if self.multiplier < 1 or math.isnan(self.multiplier):
             raise ValueError(f"multiplier must be at least 1 and not NaN, got {self.multiplier!r}")
 
-    def __call__(self, context: ExceptionContext[Any]) -> float:
+    def __call__(self, failure: HandlerFailure[Any]) -> float:
         try:
-            delay = self.initial_seconds * self.multiplier ** (context.attempt - 1)
+            delay = self.initial_seconds * self.multiplier ** (failure.attempt - 1)
         except OverflowError:  # Only the power can overflow, and zero times any power is still zero.
             delay = float("inf") if self.initial_seconds else 0.0
         if self.max_seconds is not None:
@@ -135,7 +116,7 @@ class ExponentialBackoff:
         return random.uniform(0, delay) if self.jitter else delay
 
 
-class ExceptionMiddleware(BaseMiddleware):
+class ExceptionMiddleware(Middleware):
     """Retries or recovers from a handler's exceptions by asking rules in order, like `except` clauses.
 
     With `potik.build_runtime()`, pass the rules as `exception_rules` instead of creating this middleware. Build rules with `on()`, `retry()`, `retry_forever()`, `skip()`, `reraise()`, and `dead_letter()`.
@@ -146,12 +127,12 @@ class ExceptionMiddleware(BaseMiddleware):
 
     A partition handles one record at a time, so a retry holds up its partition until the record succeeds or a later rule handles it. With key concurrency (see `Runtime`), a retry holds up only its key, though the records after it commit only once it succeeds or a rule handles it. A `retry()` rule that has used up its attempts returns None, so a later rule handles the exception. So does a `retry()` rule for a `PermanentError`, e.g. a `DecodeError`, which would fail the same way again.
 
-    The middleware's `output_topics` collects its rules' (see `DeclaresOutputs`), e.g. the dead letter topics of `dead_letter()` rules, so that the topic check covers them.
+    The middleware's `output_topics` collects its rules' (see `DeclaresOutputTopics`), e.g. the dead letter topics of `dead_letter()` rules, so that the topic check covers them.
 
     With the `otel` extra, the middleware records each exception that it retries or handles as an `exception` event on the current span. Inside `TracingMiddleware`, that span is the record's `process` span.
 
     Args:
-        *rules: Sync or async functions of an `ExceptionContext` that return a `Decision`, asked in order.
+        *rules: Sync or async functions of a `HandlerFailure` that return a `RuleDecision`, asked in order.
 
     Raises:
         TypeError: If a rule is a type or is not callable.
@@ -165,12 +146,12 @@ class ExceptionMiddleware(BaseMiddleware):
         ```
     """
 
-    def __init__(self, *rules: Rule[Any]) -> None:
+    def __init__(self, *rules: ExceptionRule[Any]) -> None:
         for rule in rules:
             if isinstance(rule, type) or not callable(rule):
-                raise TypeError(f"rules are functions of an ExceptionContext, got {rule!r}; match types with on()")
+                raise TypeError(f"rules are functions of a HandlerFailure, got {rule!r}; match types with on()")
         self._rules = rules
-        self.output_topics = tuple(topic for rule in rules for topic in _declared_topics(rule))
+        self.output_topics = tuple(topic for rule in rules for topic in declared_output_topics(rule))
 
     async def handle(self, record: ConsumerRecord, call_next: RecordHandler) -> Sequence[ProducerRecord]:
         attempt = 1
@@ -178,24 +159,24 @@ class ExceptionMiddleware(BaseMiddleware):
             try:
                 return await call_next(record)
             except Exception as exc:
-                context = ExceptionContext(exception=_single(exc), record=record, attempt=attempt)
-                decision = await self._decide(context)
+                failure = HandlerFailure(exception=unwrap_single_exception(exc), record=record, attempt=attempt)
+                decision = await self._decide(failure)
                 if decision is None or isinstance(decision, Reraise):
                     raise
                 if get_current_span is not None:
-                    get_current_span().record_exception(context.exception)
+                    get_current_span().record_exception(failure.exception)
                 if isinstance(decision, RetryAfter):
                     await anyio.sleep(decision.seconds)
                     attempt += 1
                     continue
                 return decision
 
-    async def _decide(self, context: ExceptionContext[Exception]) -> Decision:
+    async def _decide(self, failure: HandlerFailure[Exception]) -> RuleDecision:
         for rule in self._rules:
             try:
-                decision = await _resolved(rule(context))
+                decision = await _resolved(rule(failure))
             except Exception:
-                record = context.record
+                record = failure.record
                 _logger.exception(
                     "exception rule %r raised on %s [%s] at offset %s, so the next rule decides",
                     rule,
@@ -209,7 +190,7 @@ class ExceptionMiddleware(BaseMiddleware):
         return None
 
 
-def _single(exc: Exception) -> Exception:
+def unwrap_single_exception(exc: Exception) -> Exception:
     """Return the exception that `exc` holds if it is a group of one, e.g. nested task groups', else `exc`."""
     while isinstance(exc, ExceptionGroup) and len(exc.exceptions) == 1:
         exc = exc.exceptions[0]
@@ -217,8 +198,8 @@ def _single(exc: Exception) -> Exception:
 
 
 def on[ExcT: Exception](
-    match: Match[ExcT], rule: Rule[ExcT], *, topics: Iterable[NamedTopic | str] | None = None
-) -> Rule[Exception]:
+    match: ExceptionMatch[ExcT], rule: ExceptionRule[ExcT], *, topics: Iterable[NamedTopic | str] | None = None
+) -> ExceptionRule[Exception]:
     """Apply `rule` only to matching exceptions, and optionally only to some topics.
 
     For other exceptions and topics, the returned rule returns None, so the next rule decides.
@@ -248,26 +229,28 @@ def on[ExcT: Exception](
             return isinstance(exc, types)
     else:
         matches = match
-    return _Matched(matches, cast(Rule[Exception], rule), None if topics is None else frozenset(_topic_names(topics)))
+    return _Matched(
+        matches, cast(ExceptionRule[Exception], rule), None if topics is None else frozenset(topic_names(topics))
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class _Matched:
     matches: Callable[[Exception], bool]
-    rule: Rule[Exception]
+    rule: ExceptionRule[Exception]
     topics: frozenset[str] | None
 
     @property
     def output_topics(self) -> Sequence[str]:
-        return _declared_topics(self.rule)
+        return declared_output_topics(self.rule)
 
-    def __call__(self, context: ExceptionContext[Exception]) -> Decision | Awaitable[Decision]:
-        if self.topics is not None and context.record.topic() not in self.topics:
+    def __call__(self, failure: HandlerFailure[Exception]) -> RuleDecision | Awaitable[RuleDecision]:
+        if self.topics is not None and failure.record.topic() not in self.topics:
             return None
-        return self.rule(context) if self.matches(context.exception) else None
+        return self.rule(failure) if self.matches(failure.exception) else None
 
 
-def retry(*, max_attempts: int, backoff: Backoff | None = None) -> Rule[Exception]:
+def retry(*, max_attempts: int, backoff: Backoff | None = None) -> ExceptionRule[Exception]:
     """Retry until the handler has run `max_attempts` times, then pass the exception to the next rule.
 
     A `PermanentError`, e.g. a `DecodeError`, goes straight to the next rule, because retrying cannot fix it.
@@ -284,7 +267,7 @@ def retry(*, max_attempts: int, backoff: Backoff | None = None) -> Rule[Exceptio
     return _Retry(max_attempts, ExponentialBackoff() if backoff is None else backoff)
 
 
-def retry_forever(*, backoff: Backoff | None = None) -> Rule[Exception]:
+def retry_forever(*, backoff: Backoff | None = None) -> ExceptionRule[Exception]:
     """Retry until the handler succeeds.
 
     Like `retry()`, it passes a `PermanentError` to the next rule. Its partition makes no progress until the record succeeds.
@@ -300,36 +283,36 @@ class _Retry:
     max_attempts: int | None
     backoff: Backoff
 
-    def __call__(self, context: ExceptionContext[Exception]) -> RetryAfter | None:
-        if isinstance(context.exception, PermanentError):
+    def __call__(self, failure: HandlerFailure[Exception]) -> RetryAfter | None:
+        if isinstance(failure.exception, PermanentError):
             return None
-        if self.max_attempts is not None and context.attempt >= self.max_attempts:
+        if self.max_attempts is not None and failure.attempt >= self.max_attempts:
             return None
-        return RetryAfter(self.backoff(context))
+        return RetryAfter(self.backoff(failure))
 
 
-def reraise() -> Rule[Exception]:
+def reraise() -> ExceptionRule[Exception]:
     """Ask no more rules and let the exception propagate, so that it stops the partition.
 
     Put it before a rule that handles every exception, e.g. `on(InvalidOutputError, reraise())` before a `dead_letter()` rule. With `Config(stop_failed_partitions=False)`, the exception fails the run instead.
     """
 
-    def rule(context: ExceptionContext[Exception]) -> Reraise:
+    def rule(failure: HandlerFailure[Exception]) -> Reraise:
         return Reraise()
 
     return rule
 
 
-def skip() -> Rule[Exception]:
+def skip() -> ExceptionRule[Exception]:
     """Drop the failed record: commit its offset with no outputs."""
 
-    def rule(context: ExceptionContext[Exception]) -> Sequence[ProducerRecord]:
+    def rule(failure: HandlerFailure[Exception]) -> Sequence[ProducerRecord]:
         return ()
 
     return rule
 
 
-def dead_letter_headers(context: ExceptionContext[Exception]) -> list[tuple[str, str | None]]:
+def dead_letter_headers(failure: HandlerFailure[Exception]) -> list[tuple[str, str | None]]:
     """Return the headers that `dead_letter()` adds by default.
 
     - `potik.dlq.source.topic`, `potik.dlq.source.partition`, and `potik.dlq.source.offset`: where the record came from.
@@ -339,9 +322,9 @@ def dead_letter_headers(context: ExceptionContext[Exception]) -> list[tuple[str,
     - `potik.dlq.attempts`: the number of handler calls.
 
     Args:
-        context: The failed record and its exception.
+        failure: The failed record and its exception.
     """
-    record, exception = context.record, context.exception
+    record, exception = failure.record, failure.exception
     message = str(exception)
     if len(message) > _MAX_MESSAGE:
         message = f"{message[: _MAX_MESSAGE - 3]}..."
@@ -353,15 +336,15 @@ def dead_letter_headers(context: ExceptionContext[Exception]) -> list[tuple[str,
         *([] if timestamp_type == TIMESTAMP_NOT_AVAILABLE else [("potik.dlq.source.timestamp", str(timestamp))]),
         ("potik.dlq.exception.type", f"{type(exception).__module__}.{type(exception).__qualname__}"),
         ("potik.dlq.exception.message", message),
-        ("potik.dlq.attempts", str(context.attempt)),
+        ("potik.dlq.attempts", str(failure.attempt)),
     ]
 
 
 def dead_letter(
     topic: NamedTopic | str,
     *,
-    headers: Callable[[ExceptionContext[Exception]], Iterable[tuple[str, str | bytes | None]]] = dead_letter_headers,
-) -> Rule[Exception]:
+    headers: Callable[[HandlerFailure[Exception]], Iterable[tuple[str, str | bytes | None]]] = dead_letter_headers,
+) -> ExceptionRule[Exception]:
     """Write a copy of the failed record to `topic`, as the record's outputs.
 
     The copy commits in the same transaction as the failed record's offset. It keeps the record's key, value, and headers as bytes, even if they do not decode, and adds the headers that `headers` returns. It drops the record's `potik.dlq.*` headers, and any header with the name of an added one, so that a dead letter that fails again describes only its latest failure. The producer's partitioner picks its partition from the key, because the dead letter topic may have fewer partitions than the input's.
@@ -373,23 +356,23 @@ def dead_letter(
         headers: Returns the headers to add, e.g. names that your dead letter consumers expect, or `dead_letter_headers` without the exception message. Defaults to `dead_letter_headers`.
     """
     name = topic if isinstance(topic, str) else topic.name
-    _validate_topic(name)
+    validate_topic_name(name)
     return _DeadLetters(name, headers)
 
 
 @dataclass(frozen=True, slots=True)
 class _DeadLetters:
     topic: str
-    headers: Callable[[ExceptionContext[Exception]], Iterable[tuple[str, str | bytes | None]]]
+    headers: Callable[[HandlerFailure[Exception]], Iterable[tuple[str, str | bytes | None]]]
 
     @property
     def output_topics(self) -> Sequence[str]:
         return (self.topic,)
 
-    def __call__(self, context: ExceptionContext[Exception]) -> Sequence[ProducerRecord]:
-        record = context.record
+    def __call__(self, failure: HandlerFailure[Exception]) -> Sequence[ProducerRecord]:
+        record = failure.record
         received = record.headers() or ()
-        added = list(self.headers(context))
+        added = list(self.headers(failure))
         # A dead letter describes only its latest failure, e.g. of a record that a retry topic sent back.
         replaced = {name for name, _ in added}
         headers: Headers = [

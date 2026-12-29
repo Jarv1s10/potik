@@ -33,7 +33,7 @@ The [API reference](../reference.md#potik.core.Config) lists every field.
 
 potik sets the librdkafka options that its guarantees depend on, such as the isolation level and idempotence. `Config` rejects options that override them.
 
-To open a `Producer` on the same cluster, with the same `options` and `producer_options`, use `Producer.from_config(config)`.
+To open a `Producer` on the same cluster, with the same `options` and `producer_options`, use `open_producer_from_config(config)`.
 
 ## ACLs
 

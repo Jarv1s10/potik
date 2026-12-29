@@ -8,11 +8,11 @@ import pytest
 from confluent_kafka import Message
 
 from potik import ConsumerRecord, InvalidOutputError, ProducerRecord
-from potik.core.middleware import _chain, _checked
+from potik.core.middleware import with_output_check, wrap_in_middleware
 from potik.middleware import (
-    ExceptionContext,
     ExceptionMiddleware,
     ExponentialBackoff,
+    HandlerFailure,
     RetryAfter,
     dead_letter,
     on,
@@ -39,13 +39,13 @@ def test_retry_keeps_a_falsy_custom_backoff(forever: bool) -> None:
         def __bool__(self) -> bool:
             return False
 
-        def __call__(self, context: ExceptionContext[Exception]) -> float:
+        def __call__(self, failure: HandlerFailure[Exception]) -> float:
             return 0.0
 
     backoff = NoWait()
     rule = retry_forever(backoff=backoff) if forever else retry(max_attempts=2, backoff=backoff)
-    context = ExceptionContext(exception=TimeoutError(), record=Message(), attempt=1)
-    assert rule(context) == RetryAfter(0)
+    failure = HandlerFailure(exception=TimeoutError(), record=Message(), attempt=1)
+    assert rule(failure) == RetryAfter(0)
 
 
 async def test_fail_stops_the_rules_before_a_rule_for_every_exception() -> None:
@@ -55,18 +55,20 @@ async def test_fail_stops_the_rules_before_a_rule_for_every_exception() -> None:
         return ProducerRecord("accepted")  # ty: ignore[invalid-return-type]
 
     rules = (on(InvalidOutputError, reraise()), on(Exception, dead_letter("dead")))
-    handle = _chain([ExceptionMiddleware(*rules)], "handle", _checked(handler, "the handler"))
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(*rules)], "handle", with_output_check(handler, "the handler", 1_000_000)
+    )
     with pytest.raises(InvalidOutputError, match="the handler returned a ProducerRecord, not a list or tuple"):
         await handle(Message(topic="orders", partition=0, offset=0))
 
 
 def test_dead_letters_add_the_headers_function_s_headers_after_the_record_s() -> None:
-    def headers(context: ExceptionContext[Exception]) -> list[tuple[str, str]]:
-        return [("kafka_dlt-original-topic", context.record.topic())]
+    def headers(failure: HandlerFailure[Exception]) -> list[tuple[str, str]]:
+        return [("kafka_dlt-original-topic", failure.record.topic())]
 
     record = Message(topic="orders", partition=0, offset=0, key=b"k", value=b"v", headers=[("tenant", b"acme")])
-    context = ExceptionContext(exception=TimeoutError(), record=record, attempt=1)
-    assert dead_letter("dead", headers=headers)(context) == (
+    failure = HandlerFailure(exception=TimeoutError(), record=record, attempt=1)
+    assert dead_letter("dead", headers=headers)(failure) == (
         ProducerRecord("dead", b"k", b"v", [("tenant", b"acme"), ("kafka_dlt-original-topic", "orders")]),
     )
 
@@ -74,13 +76,13 @@ def test_dead_letters_add_the_headers_function_s_headers_after_the_record_s() ->
 def test_a_dead_letter_that_fails_again_replaces_the_earlier_failure_s_headers() -> None:
     """Received `potik.dlq.*` headers, and received headers with an added name, give way to the new failure's."""
 
-    def headers(context: ExceptionContext[Exception]) -> list[tuple[str, str]]:
+    def headers(failure: HandlerFailure[Exception]) -> list[tuple[str, str]]:
         return [("potik.dlq.attempts", "1"), ("x-failure", "new")]
 
     received = [("tenant", b"acme"), ("potik.dlq.exception.message", b"old"), ("x-failure", b"old")]
     record = Message(topic="orders.retry", partition=0, offset=0, headers=received)
-    context = ExceptionContext(exception=TimeoutError(), record=record, attempt=1)
-    (output,) = dead_letter("dead", headers=headers)(context)
+    failure = HandlerFailure(exception=TimeoutError(), record=record, attempt=1)
+    (output,) = dead_letter("dead", headers=headers)(failure)
     assert output.headers == [("tenant", b"acme"), ("potik.dlq.attempts", "1"), ("x-failure", "new")]
 
 
@@ -100,11 +102,15 @@ async def test_rules_see_the_single_exception_of_a_task_group() -> None:
 
     seen: list[Exception] = []
 
-    def retry_timeouts(context: ExceptionContext[TimeoutError]) -> RetryAfter:
-        seen.append(context.exception)
+    def retry_timeouts(failure: HandlerFailure[TimeoutError]) -> RetryAfter:
+        seen.append(failure.exception)
         return RetryAfter(0)
 
-    handle = _chain([ExceptionMiddleware(on(TimeoutError, retry_timeouts))], "handle", _checked(handler, "the handler"))
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(on(TimeoutError, retry_timeouts))],
+        "handle",
+        with_output_check(handler, "the handler", 1_000_000),
+    )
     with pytest.raises(ExceptionGroup) as caught:
         await handle(Message(topic="orders", partition=0, offset=0))
     assert [type(exc) for exc in seen] == [TimeoutError]
@@ -115,7 +121,11 @@ async def test_rules_see_the_single_exception_of_a_task_group() -> None:
     async def failing(record: ConsumerRecord) -> Sequence[ProducerRecord]:
         raise several
 
-    handle = _chain([ExceptionMiddleware(on(TimeoutError, retry_timeouts))], "handle", _checked(failing, "the handler"))
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(on(TimeoutError, retry_timeouts))],
+        "handle",
+        with_output_check(failing, "the handler", 1_000_000),
+    )
     with pytest.raises(ExceptionGroup) as caught:
         await handle(Message(topic="orders", partition=0, offset=0))
     assert caught.value is several
@@ -127,8 +137,10 @@ async def test_a_nan_delay_passes_the_exception_on_instead_of_waiting_forever(ca
     async def handler(record: ConsumerRecord) -> Sequence[ProducerRecord]:
         raise TimeoutError("slow")
 
-    handle = _chain(
-        [ExceptionMiddleware(lambda context: RetryAfter(math.nan))], "handle", _checked(handler, "the handler")
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(lambda failure: RetryAfter(math.nan))],
+        "handle",
+        with_output_check(handler, "the handler", 1_000_000),
     )
     with anyio.fail_after(1), pytest.raises(TimeoutError, match="slow") as caught:
         await handle(Message(topic="orders", partition=0, offset=0))
@@ -144,11 +156,13 @@ async def test_a_rule_that_raises_leaves_the_exception_to_the_next_rule(caplog: 
     async def handler(record: ConsumerRecord) -> Sequence[ProducerRecord]:
         raise TimeoutError("slow")
 
-    async def recover(context: ExceptionContext[TimeoutError]) -> Sequence[ProducerRecord]:
+    async def recover(failure: HandlerFailure[TimeoutError]) -> Sequence[ProducerRecord]:
         raise ConnectionError("recovery database is down")
 
     rules = (on(TimeoutError, recover), on(Exception, dead_letter("dead")))
-    handle = _chain([ExceptionMiddleware(*rules)], "handle", _checked(handler, "the handler"))
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(*rules)], "handle", with_output_check(handler, "the handler", 1_000_000)
+    )
     [letter] = await handle(Message(topic="orders", partition=0, offset=0))
     assert letter.topic == "dead"
     assert dict(letter.headers or ())["potik.dlq.exception.type"] == "builtins.TimeoutError"

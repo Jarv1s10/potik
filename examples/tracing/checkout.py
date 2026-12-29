@@ -14,7 +14,7 @@ from common import BOOTSTRAP, KEYED, Order, orders, setup
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind
 
-from potik import Producer
+from potik import open_producer
 from potik.middleware.tracing import TracingMiddleware
 
 setup("checkout")
@@ -25,7 +25,7 @@ interval = float(sys.argv[2]) if len(sys.argv) > 2 else 0.5
 
 async def main() -> None:
     # The same middleware as the potik services, so each send gets a span and carries its context.
-    async with Producer(BOOTSTRAP, middleware=[TracingMiddleware(optional_attributes=KEYED)]) as producer:
+    async with open_producer(BOOTSTRAP, middleware=[TracingMiddleware(optional_attributes=KEYED)]) as producer:
         for n in range(1, count + 1):
             order = Order(
                 id=str(uuid4()),

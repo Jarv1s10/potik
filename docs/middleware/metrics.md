@@ -10,12 +10,12 @@ Pass one instance to the runtime and one to each producer. Put it first in `midd
 
 ```python
 import potik
-from potik import Producer
+from potik import open_producer
 from potik.middleware.metrics import MetricsMiddleware
 
 
 async def main() -> None:
-    async with Producer("broker:9092", middleware=[MetricsMiddleware()]) as producer:
+    async with open_producer("broker:9092", middleware=[MetricsMiddleware()]) as producer:
         await potik.build_runtime(config, [router], context=producer, middleware=[MetricsMiddleware()]).run()
 ```
 

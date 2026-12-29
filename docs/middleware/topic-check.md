@@ -16,7 +16,8 @@ Set `potik.build_runtime(..., check_topics=False)` to skip the check, for exampl
 A `Producer` checks nothing by default. Pass it a `TopicCheckMiddleware` with the topics it sends to, and opening the producer fails if one is missing:
 
 ```python
-producer = Producer("broker:9092", middleware=[TopicCheckMiddleware([orders])])
+async with open_producer("broker:9092", middleware=[TopicCheckMiddleware([orders])]) as producer:
+    ...
 ```
 
 ## Core runtime

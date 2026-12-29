@@ -7,7 +7,18 @@ import anyio
 import pytest
 
 import potik
-from potik import Config, ConsumerRecord, Context, Key, Producer, Router, Runtime, Topic
+from potik import (
+    Config,
+    ConsumerRecord,
+    Context,
+    Key,
+    Producer,
+    Router,
+    Runtime,
+    Topic,
+    open_producer,
+    open_producer_from_config,
+)
 from potik.middleware import TopicCheckError, dead_letter, on
 from potik.testing import MockCluster
 
@@ -45,7 +56,7 @@ def shop(config: Config, producer: Producer) -> Runtime:
 async def serve(cluster: MockCluster, *, task_status=anyio.TASK_STATUS_IGNORED) -> None:
     """Run the shop on `cluster`, as the service's `main` runs it on Kafka."""
     config = cluster.config(Config(bootstrap_servers="kafka:9092", group_id="shop"))
-    async with Producer.from_config(config) as producer:
+    async with open_producer_from_config(config) as producer:
         await shop(config, producer).run(task_status=task_status, handle_signals=False)
 
 
@@ -53,15 +64,15 @@ async def test_an_app_runs_end_to_end() -> None:
     with MockCluster() as cluster:
         for topic in (orders, accepted, audit, rejected):
             cluster.create_topic(topic, partitions=2)
-        async with Producer(cluster.bootstrap_servers) as producer:
+        async with open_producer(cluster.bootstrap_servers) as producer:
             for order in ("a", "bad", "b"):
                 await producer.send(orders(order, key=f"c-{order}", timestamp=EVENT_TIME))
         async with anyio.create_task_group() as tasks:
             await tasks.start(serve, cluster)
-            outputs = await cluster.wait_records(accepted, 2)
-            dead_letters = await cluster.wait_records(rejected, 1)
+            outputs = await cluster.wait_for_records(accepted, 2)
+            dead_letters = await cluster.wait_for_records(rejected, 1)
             tasks.cancel_scope.cancel()
-        sends = await cluster.wait_records(audit, 2)
+        sends = await cluster.wait_for_records(audit, 2)
     assert sorted((record.key(), record.value()) for record in outputs) == [(b"c-a", b"A"), (b"c-b", b"B")]
     assert [record.value() for record in dead_letters] == [b"bad"]
     assert {record.timestamp()[1] for record in outputs} == {EVENT_TIME}
@@ -83,7 +94,7 @@ async def test_waiting_for_more_records_than_the_topic_has_times_out() -> None:
     with MockCluster() as cluster:
         cluster.create_topic(orders)
         with pytest.raises(TimeoutError, match="has 0 of 1"):
-            await cluster.wait_records(orders, 1, timeout=0.2)
+            await cluster.wait_for_records(orders, 1, timeout=0.2)
 
 
 async def test_probes_follow_the_run() -> None:
@@ -92,7 +103,7 @@ async def test_probes_follow_the_run() -> None:
         for topic in (orders, accepted, audit, rejected):
             cluster.create_topic(topic)
         config = cluster.config(Config(bootstrap_servers="kafka:9092", group_id="shop"))
-        async with Producer.from_config(config) as producer:
+        async with open_producer_from_config(config) as producer:
             runtime = shop(config, producer)
             assert (runtime.liveness(), runtime.readiness()) == (None, "not running")
             async with anyio.create_task_group() as tasks:
@@ -108,7 +119,7 @@ async def test_one_run_at_a_time_handles_signals() -> None:
         for topic in (orders, accepted, audit, rejected):
             cluster.create_topic(topic)
         config = cluster.config(Config(bootstrap_servers="kafka:9092", group_id="shop"))
-        async with Producer.from_config(config) as producer:
+        async with open_producer_from_config(config) as producer:
             async with anyio.create_task_group() as tasks:
                 await tasks.start(shop(config, producer).run)
                 second = shop(config, producer)
@@ -127,7 +138,7 @@ async def test_a_run_that_cannot_handle_signals_can_run_without_them() -> None:
         for topic in (orders, accepted, audit, rejected):
             cluster.create_topic(topic)
         config = cluster.config(Config(bootstrap_servers="kafka:9092", group_id="shop"))
-        async with Producer.from_config(config) as producer:
+        async with open_producer_from_config(config) as producer:
             runtime = shop(config, producer)
             with pytest.raises(RuntimeError, match="main thread"):
                 await anyio.to_thread.run_sync(anyio.run, runtime.run)
@@ -144,10 +155,10 @@ async def test_a_producer_partitions_keys_as_the_java_client() -> None:
     keyed = Topic("keyed", str)
     with MockCluster() as cluster:
         cluster.create_topic(keyed, partitions=10)
-        async with Producer(cluster.bootstrap_servers) as producer:
+        async with open_producer(cluster.bootstrap_servers) as producer:
             for key in JAVA_PARTITIONS:
                 await producer.send(keyed("x", key=key))
-        records = await cluster.wait_records(keyed, len(JAVA_PARTITIONS))
+        records = await cluster.wait_for_records(keyed, len(JAVA_PARTITIONS))
     assert {record.key(): record.partition() for record in records} == {
         key.encode(): partition for key, partition in JAVA_PARTITIONS.items()
     }

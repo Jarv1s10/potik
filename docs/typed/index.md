@@ -36,7 +36,7 @@ Each topic has one handler. Registering a second handler for a topic, in the sam
 | `context` | What handlers take as `Context()` parameters (see [Context](#context)) |
 | `middleware` | Middleware instances, outermost first (see [Middleware](../middleware/index.md)) |
 | `exception_rules` | Rules that retry failed handlers or write dead letters (see [Exception rules](../middleware/exceptions.md)) |
-| `max_concurrency` | The maximum number of handler calls at once (see [Concurrency limits](../middleware/concurrency.md)) |
+| `max_concurrent_calls` | The maximum number of handler calls at once (see [Concurrency limits](../middleware/concurrency.md)) |
 | `check_topics` | Whether the run first checks that its topics exist, `True` by default (see [Topic check](../middleware/topic-check.md)) |
 
 A runtime runs once, so build each run's runtime in a function. Tests then call the same function with a test cluster's config:
@@ -53,7 +53,7 @@ Handlers get the resources they need, such as a database pool or a `Producer`, f
 ```python
 from dataclasses import dataclass
 
-from potik import Context, Producer
+from potik import Context, Producer, open_producer_from_config
 
 
 @dataclass
@@ -72,7 +72,7 @@ def build(config: Config, services: Services) -> Runtime:
 
 
 async def main() -> None:
-    async with create_pool() as db, Producer.from_config(CONFIG) as producer:
+    async with create_pool() as db, open_producer_from_config(CONFIG) as producer:
         await build(CONFIG, Services(db, producer)).run()
 
 

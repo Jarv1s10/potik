@@ -9,13 +9,13 @@ import anyio.lowlevel
 import pytest
 from confluent_kafka import KafkaException
 
-from potik import Producer
-from potik.core import BaseMiddleware, RunScope
+from potik import open_producer
+from potik.core import Middleware, RunScope
 
 pytestmark = pytest.mark.anyio
 
 
-class Recorder(BaseMiddleware):
+class Recorder(Middleware):
     def __init__(self) -> None:
         self.runs: list[type[BaseException] | None] = []
         self.handled = 0
@@ -27,7 +27,7 @@ class Recorder(BaseMiddleware):
     async def lifespan(self, scope):
         assert isinstance(scope, RunScope)
         self.scope = scope
-        self.running.add(scope.status().running)
+        self.running.add(scope.status().is_running)
         try:
             yield
         except BaseException as exc:
@@ -37,7 +37,7 @@ class Recorder(BaseMiddleware):
 
     async def handle(self, record, call_next):
         outputs = await call_next(record)
-        self.running.add(self.scope.status().running)
+        self.running.add(self.scope.status().is_running)
         self.handled += 1
         return outputs
 
@@ -57,7 +57,7 @@ async def test_cancelled_run_lets_lifespans_clean_up(workload) -> None:
     work = workload(1, 10)
     cleaned = []
 
-    class Pool(BaseMiddleware):
+    class Pool(Middleware):
         @asynccontextmanager
         async def lifespan(self, scope):
             try:
@@ -89,29 +89,29 @@ async def test_stages_wrap_every_run_record_and_commit(workload) -> None:
     assert {message.value() for message in work.outputs()} == {b"final"}
 
 
-class SkipsCommit(BaseMiddleware):
+class SkipsCommit(Middleware):
     async def commit(self, transaction, call_next):
         pass
 
 
-class ChangesOffsets(BaseMiddleware):
+class ChangesOffsets(Middleware):
     async def commit(self, transaction, call_next):
         await call_next(replace(transaction, offsets=dict(transaction.offsets)))
 
 
-class ClearsOffsets(BaseMiddleware):
+class ClearsOffsets(Middleware):
     async def commit(self, transaction, call_next):
         transaction.offsets.clear()
         await call_next(transaction)
 
 
-class SwallowsCommitFailure(BaseMiddleware):
+class SwallowsCommitFailure(Middleware):
     async def commit(self, transaction, call_next):
         with suppress(Exception):
             await call_next(transaction)
 
 
-class SwallowsRunFailure(BaseMiddleware):
+class SwallowsRunFailure(Middleware):
     @asynccontextmanager
     async def lifespan(self, scope):
         with suppress(Exception):
@@ -155,6 +155,7 @@ async def test_an_instance_serves_one_owner(workload) -> None:
     with pytest.raises(RuntimeError, match="this Recorder was already used by a runtime or producer"):
         await work.typed(middleware=[shared]).run(handle_signals=False)
     with pytest.raises(RuntimeError, match="already used"):
-        await Producer(work.bootstrap, middleware=[shared]).__aenter__()
+        async with open_producer(work.bootstrap, middleware=[shared]):
+            pass
     with pytest.raises(TypeError, match=r"pass a Recorder instance, e.g. Recorder\(\), not the class"):
         work.typed(middleware=[Recorder])

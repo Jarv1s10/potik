@@ -33,7 +33,7 @@ from potik import (
     Runtime,
     Topic,
 )
-from potik.core import BaseMiddleware
+from potik.core import Middleware
 from potik.core.types import RecordHandler
 from potik.middleware import (
     ExceptionMiddleware,
@@ -42,7 +42,7 @@ from potik.middleware import (
     retry,
     skip,
 )
-from potik.serde import Decoder, Encoder, MsgspecJson, PydanticJson, Resolver, SerdeContext, Text
+from potik.serde import Decoder, DecoderLoader, Encoder, MsgspecJson, PydanticJson, Text, TopicPart
 from potik.testing import handle_record
 
 pytestmark = pytest.mark.anyio
@@ -132,7 +132,7 @@ async def test_handle_record_checks_outputs_that_middleware_replaces() -> None:
     @router.handler(orders)
     async def handle(order: Order) -> None: ...
 
-    class Replace(BaseMiddleware):
+    class Replace(Middleware):
         async def handle(self, record: ConsumerRecord, call_next: RecordHandler) -> Sequence[ProducerRecord]:
             await call_next(record)
             return ProducerRecord("accepted")  # ty: ignore[invalid-return-type]
@@ -152,7 +152,7 @@ async def test_parameters_read_the_record_that_middleware_passes_on() -> None:
         def value(self) -> bytes:
             return b'{"sku": "B"}'
 
-    class Decrypting(BaseMiddleware):
+    class Decrypting(Middleware):
         async def handle(self, record: ConsumerRecord, call_next: RecordHandler) -> Sequence[ProducerRecord]:
             return await call_next(
                 Decrypted(topic=record.topic(), partition=record.partition(), offset=record.offset())
@@ -201,7 +201,7 @@ async def test_text_takes_subclasses_and_new_types_as_their_base() -> None:
 
 
 async def test_text_decodes_ints_only_in_the_form_it_encodes() -> None:
-    decode = Text().decoder(int, SerdeContext("numbers", "key"))
+    decode = Text().decoder(int, TopicPart("numbers", "key"))
     assert decode is not None
     assert decode(b"-12") == -12
     for data in (b" 10", b"1_0", b"+10", b"", b"-"):
@@ -261,9 +261,9 @@ async def test_topics_require_serdes_of_their_types() -> None:
         Topic("", Order, serde=JSON)
 
     class Both(FlakyRegistry):
-        def decoder(self, tp: object, context: SerdeContext) -> Decoder: ...
+        def decoder(self, tp: object, topic_part: TopicPart) -> Decoder: ...
 
-    with pytest.raises(TypeError, match=r"either decoder\(\) or resolver\(\), got Both"):
+    with pytest.raises(TypeError, match=r"either decoder\(\) or decoder_loader\(\), got Both"):
         Topic("both", Order, serde=Both())
 
 
@@ -427,15 +427,15 @@ async def test_middleware_handles_records_as_in_a_run() -> None:
 
 
 class FlakyRegistry:
-    """An async serde of JSON whose resolver times out `outages` times before it resolves. It records the contexts it serves."""
+    """An async serde of JSON whose decoder loader times out `outages` times before it resolves. It records the topic_parts it serves."""
 
     def __init__(self, outages: int = 0) -> None:
         self.outages = outages
-        self.contexts: list[SerdeContext] = []
+        self.topic_parts: list[TopicPart] = []
 
-    def resolver(self, tp: object, context: SerdeContext) -> Resolver:
-        self.contexts.append(context)
-        decode = JSON.decoder(tp, context)
+    def decoder_loader(self, tp: object, topic_part: TopicPart) -> DecoderLoader:
+        self.topic_parts.append(topic_part)
+        decode = JSON.decoder(tp, topic_part)
 
         async def resolve(data: bytes) -> Decoder:
             await anyio.lowlevel.checkpoint()
@@ -446,16 +446,16 @@ class FlakyRegistry:
 
         return resolve
 
-    def encoder(self, tp: object, context: SerdeContext) -> Encoder:
-        self.contexts.append(context)
-        return JSON.encoder(tp, context)
+    def encoder(self, tp: object, topic_part: TopicPart) -> Encoder:
+        self.topic_parts.append(topic_part)
+        return JSON.encoder(tp, topic_part)
 
 
 async def test_async_serdes_retry_failures_to_resolve_but_not_to_decode() -> None:
     registry = FlakyRegistry(outages=1)
     registered = Topic("registered", Order, key_type=int, serde=registry, key_serde=registry)
-    value, key = SerdeContext("registered", "value"), SerdeContext("registered", "key")
-    assert registry.contexts == [value, value, key, key]  # Each part's resolver, then its encoder.
+    value, key = TopicPart("registered", "value"), TopicPart("registered", "key")
+    assert registry.topic_parts == [value, value, key, key]  # Each part's decoder loader, then its encoder.
     router = Router()
     seen = []
 
@@ -734,7 +734,7 @@ async def test_middleware_hands_values_to_dependencies_in_context_variables() ->
     router = Router()
     tenant: ContextVar[str] = ContextVar("tenant")
 
-    class Tenant(BaseMiddleware):
+    class Tenant(Middleware):
         async def handle(self, record: ConsumerRecord, call_next: RecordHandler) -> Sequence[ProducerRecord]:
             token = tenant.set("acme")
             try:
@@ -874,8 +874,8 @@ class CountingJson:
     def __init__(self) -> None:
         self.decodes = 0
 
-    def decoder(self, tp: object, context: SerdeContext) -> Decoder:
-        decode = JSON.decoder(tp, context)
+    def decoder(self, tp: object, topic_part: TopicPart) -> Decoder:
+        decode = JSON.decoder(tp, topic_part)
 
         def counted(data: bytes) -> object:
             self.decodes += 1
@@ -883,8 +883,8 @@ class CountingJson:
 
         return counted
 
-    def encoder(self, tp: object, context: SerdeContext) -> Encoder:
-        return JSON.encoder(tp, context)
+    def encoder(self, tp: object, topic_part: TopicPart) -> Encoder:
+        return JSON.encoder(tp, topic_part)
 
 
 class CountingRegistry:
@@ -893,8 +893,8 @@ class CountingRegistry:
     def __init__(self) -> None:
         self.decodes = 0
 
-    def resolver(self, tp: object, context: SerdeContext) -> Resolver:
-        decode = JSON.decoder(tp, context)
+    def decoder_loader(self, tp: object, topic_part: TopicPart) -> DecoderLoader:
+        decode = JSON.decoder(tp, topic_part)
 
         async def resolve(data: bytes) -> Decoder:
             self.decodes += 1
@@ -902,8 +902,24 @@ class CountingRegistry:
 
         return resolve
 
-    def encoder(self, tp: object, context: SerdeContext) -> Encoder:
-        return JSON.encoder(tp, context)
+    def encoder(self, tp: object, topic_part: TopicPart) -> Encoder:
+        return JSON.encoder(tp, topic_part)
+
+
+async def test_raw_bytes_follow_a_dependency_that_changes_the_record() -> None:
+    router = Router()
+    seen = []
+
+    def redact(value: bytes, record: ConsumerRecord) -> bytes:
+        record.set_value(b"redacted")
+        return value
+
+    @router.handler("raw")
+    async def handle(before: Annotated[bytes, Depends(redact)], after: bytes) -> None:
+        seen.append((before, after))
+
+    await handle_record(runtime_of(router), ProducerRecord("raw", None, b"personal"))
+    assert seen == [(b"personal", b"redacted")]
 
 
 @pytest.mark.parametrize("serde", [CountingJson, CountingRegistry])
@@ -1186,7 +1202,7 @@ async def test_exception_rules_run_inside_the_middleware() -> None:
     """Middleware sees the dead letter that a rule returns, not the exception."""
     seen = []
 
-    class Recorder(BaseMiddleware):
+    class Recorder(Middleware):
         async def handle(self, record: ConsumerRecord, call_next: RecordHandler) -> Sequence[ProducerRecord]:
             outputs = await call_next(record)
             seen.append([output.topic for output in outputs])

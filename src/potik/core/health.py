@@ -32,11 +32,11 @@ def liveness(status: RuntimeStatus, config: Config, *, now: float | None = None,
     """
     if status.failure is not None:
         return f"run failed with {type(status.failure).__name__}"
-    if not status.running:
+    if not status.is_running:
         return None
     now = time.monotonic() if now is None else now
-    if status.polled_at is not None:
-        stuck = now - status.polled_at
+    if status.last_polled_at is not None:
+        stuck = now - status.last_polled_at
         if stuck > config.rebalance_timeout_ms / 1000 + slack:
             return f"no poll returned for {stuck:.0f}s"
     if status.oldest_uncommitted_at is not None:
@@ -56,6 +56,6 @@ def readiness(status: RuntimeStatus) -> str | None:
     """
     if status.failure is not None:
         return f"run failed with {type(status.failure).__name__}"
-    if not status.running:
+    if not status.is_running:
         return "not running"
     return None

@@ -6,16 +6,16 @@ A `Producer` sends records at once, outside any transaction. Use it where there 
 
 ## In an API
 
-Open the producer once, in the framework's lifespan, and send from the request handlers:
+Open one producer with `open_producer()`, in the framework's lifespan, and send from the request handlers:
 
 ```python
-from potik import Producer
+from potik import Producer, open_producer
 from potik.middleware import TopicCheckMiddleware
 
 
 @asynccontextmanager
 async def lifespan(api: FastAPI) -> AsyncGenerator[dict[str, Producer]]:
-    async with Producer("localhost:9092", middleware=[TopicCheckMiddleware([orders])]) as producer:
+    async with open_producer("localhost:9092", middleware=[TopicCheckMiddleware([orders])]) as producer:
         yield {"producer": producer}
 
 
@@ -28,9 +28,9 @@ async def place(order: Order, producer: Annotated[Producer, Depends(get_producer
     await producer.send(orders(order, key=order.customer))
 ```
 
-The [topic check](middleware/topic-check.md) fails the lifespan if a topic is missing. A producer opens only once, so each test client's lifespan opens a new one.
+The [topic check](middleware/topic-check.md) fails the lifespan if a topic is missing. Each test client's lifespan opens a producer of its own.
 
-`Producer.from_config(config)` opens a producer with a runtime's `Config`. It uses the config's `bootstrap_servers`, `options`, and `producer_options`.
+`open_producer_from_config(config)` opens a producer with a runtime's `Config`. It uses the config's `bootstrap_servers`, `options`, and `producer_options`.
 
 ## In a handler
 
@@ -44,7 +44,7 @@ async def charge(payment: Payment, producer: Annotated[Producer, Context()]) -> 
 
 
 async def main() -> None:
-    async with Producer.from_config(config) as producer:
+    async with open_producer_from_config(config) as producer:
         await potik.build_runtime(config, [router], context=producer).run()
 ```
 

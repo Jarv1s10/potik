@@ -6,16 +6,10 @@ from typing import Any, Generic, Protocol, Self, cast, overload
 from typing_extensions import TypeForm, TypeVar, is_typeddict
 
 from potik.core.errors import PermanentError, PotikError
-from potik.core.topics import _validate_topic
+from potik.core.topics import validate_topic_name
 from potik.core.types import Headers, ProducerRecord
 from potik.middleware.topics import NamedTopic
-from potik.serde import AsyncSerde, Decoder, Encoder, Resolver, Serde, SerdeContext, Text, _type_name
-
-__all__ = [
-    "EncodeError",
-    "OutputTopic",
-    "Topic",
-]
+from potik.serde import AsyncSerde, Decoder, DecoderLoader, Encoder, Serde, Text, TopicPart, type_name
 
 _TEXT = Text()
 
@@ -42,16 +36,16 @@ _PROMOTED: dict[type, tuple[type, ...]] = {float: (float, int), complex: (comple
 
 
 @dataclass(frozen=True, slots=True)
-class _Codec[T]:
-    """Converts a topic's keys or values. Exactly one of `decode` and `resolve` is set, by the serde's kind."""
+class Codec[T]:
+    """Converts a topic's keys or values. Exactly one of `decode` and `load_decoder` is set, by the serde's kind."""
 
     decode: Decoder[T] | None
-    resolve: Resolver[T] | None
+    load_decoder: DecoderLoader[T] | None
     encode: Encoder[T]
     instance_of: type | tuple[type, ...] | None  # the classes of the objects to encode, if isinstance() can check them
 
     async def decoded(self, data: bytes) -> T:
-        decode = self.decode if self.resolve is None else await self.resolve(data)
+        decode = self.decode if self.load_decoder is None else await self.load_decoder(data)
         return cast(Decoder[T], decode)(data)
 
 
@@ -89,8 +83,8 @@ class Topic(Generic[_V, _K]):
     key_type: TypeForm[_K]
     serde: Serde | AsyncSerde
     key_serde: Serde | AsyncSerde
-    _value: _Codec[_V]
-    _key: _Codec[_K]
+    _value: Codec[_V]
+    _key: Codec[_K]
 
     @overload
     def __init__(
@@ -120,11 +114,11 @@ class Topic(Generic[_V, _K]):
         serde: Serde | AsyncSerde = _TEXT,
         key_serde: Serde | AsyncSerde = _TEXT,
     ) -> None:
-        _validate_topic(name)
+        validate_topic_name(name)
         for given in (serde, key_serde):
             if isinstance(given, Serde) == isinstance(given, AsyncSerde):
                 raise TypeError(
-                    f"a serde is a Serde or an AsyncSerde, with encoder() and either decoder() or resolver(), "
+                    f"a serde is a Serde or an AsyncSerde, with encoder() and either decoder() or decoder_loader(), "
                     f"got {type(given).__name__}"
                 )
         set_field = super().__setattr__
@@ -134,8 +128,8 @@ class Topic(Generic[_V, _K]):
             ("key_type", key_type),
             ("serde", serde),
             ("key_serde", key_serde),
-            ("_value", _codec(SerdeContext(name, "value"), serde, value_type)),
-            ("_key", _codec(SerdeContext(name, "key"), key_serde, key_type)),
+            ("_value", _codec(TopicPart(name, "value"), serde, value_type)),
+            ("_key", _codec(TopicPart(name, "key"), key_serde, key_type)),
         ):
             set_field(field, value)
 
@@ -199,13 +193,13 @@ class Topic(Generic[_V, _K]):
         """
         return await self._key.decoded(data)
 
-    def _encode_part[T](self, obj: T, tp: object, codec: _Codec[T], part: str) -> bytes:
+    def _encode_part[T](self, obj: T, tp: object, codec: Codec[T], part: str) -> bytes:
         # Serdes may not check: pydantic serializes any object with the model's attributes as the model, and True as an int's 1. bool subclasses int, so it is checked apart.
         if (cls := codec.instance_of) is not None and (
             not isinstance(obj, cls) or (isinstance(obj, bool) and (cls is int or cls in _PROMOTED.values()))
         ):
             raise EncodeError(
-                f"topic {self.name!r} takes {_type_name(tp)} {part}s, got {_type_name(type(obj))}", topic=self.name
+                f"topic {self.name!r} takes {type_name(tp)} {part}s, got {type_name(type(obj))}", topic=self.name
             )
         try:
             return codec.encode(obj)
@@ -213,27 +207,27 @@ class Topic(Generic[_V, _K]):
             raise EncodeError(f"cannot encode a {part} to topic {self.name!r}: {exc}", topic=self.name) from exc
 
     def __repr__(self) -> str:
-        key_type = "" if self.key_type is str else f", key_type={_type_name(self.key_type)}"
-        return f"Topic({self.name!r}, {_type_name(self.value_type)}{key_type})"
+        key_type = "" if self.key_type is str else f", key_type={type_name(self.key_type)}"
+        return f"Topic({self.name!r}, {type_name(self.value_type)}{key_type})"
 
 
-def _codec(context: SerdeContext, serde: Serde | AsyncSerde, tp: TypeForm[Any]) -> _Codec[Any]:
-    topic, part = context.topic, f"{context.part}s"
+def _codec(topic_part: TopicPart, serde: Serde | AsyncSerde, tp: TypeForm[Any]) -> Codec[Any]:
+    topic, part = topic_part.topic, f"{topic_part.part}s"
     try:
         if isinstance(serde, Serde):
-            decode, resolve = serde.decoder(tp, context), None
+            decode, load_decoder = serde.decoder(tp, topic_part), None
         else:
-            decode, resolve = None, serde.resolver(tp, context)
-        encode = serde.encoder(tp, context)
+            decode, load_decoder = None, serde.decoder_loader(tp, topic_part)
+        encode = serde.encoder(tp, topic_part)
     except Exception as exc:  # e.g. pydantic's PydanticSchemaGenerationError
-        raise TypeError(f"topic {topic!r}: {serde!r} cannot take {_type_name(tp)} {part}: {exc}") from exc
-    if (decode is None and resolve is None) or encode is None:
-        option = "key_serde" if context.part == "key" else "serde"
+        raise TypeError(f"topic {topic!r}: {serde!r} cannot take {type_name(tp)} {part}: {exc}") from exc
+    if (decode is None and load_decoder is None) or encode is None:
+        option = "key_serde" if topic_part.part == "key" else "serde"
         raise TypeError(
-            f"topic {topic!r}: {serde!r} does not take {_type_name(tp)} {part}; "
+            f"topic {topic!r}: {serde!r} does not take {type_name(tp)} {part}; "
             f"pass a serde that does, e.g. {option}=PydanticJson()"
         )
-    return _Codec(decode, resolve, encode, _instance_of(tp))
+    return Codec(decode, load_decoder, encode, _instance_of(tp))
 
 
 def _instance_of(tp: object) -> type | tuple[type, ...] | None:

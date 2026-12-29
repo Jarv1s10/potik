@@ -7,14 +7,25 @@ import pytest
 from harness import read_committed
 
 import potik
-from potik import Config, Context, Delivery, Key, Producer, ProducerRecord, Router, resume_or_earliest
+from potik import (
+    Config,
+    Context,
+    Delivery,
+    Key,
+    Producer,
+    ProducerRecord,
+    Router,
+    open_producer,
+    open_producer_from_config,
+    resume_or_earliest,
+)
 
 pytestmark = pytest.mark.anyio
 
 
 async def test_send_returns_where_the_broker_appended_it(workload) -> None:
     work = workload(2, 0)
-    async with Producer(work.bootstrap) as producer:
+    async with open_producer(work.bootstrap) as producer:
         first = await producer.send(ProducerRecord(work.target, b"k", b"v1", [("h", b"1")], partition=1))
         second = await producer.send(ProducerRecord(work.target, b"k", b"v2", partition=1))
     assert (first, second) == (Delivery(1, 0), Delivery(1, 1))
@@ -31,7 +42,7 @@ async def test_a_full_queue_makes_sends_wait(workload) -> None:
         deliveries.append(await producer.send(ProducerRecord(work.target, str(n).encode(), b"v")))
 
     async with (
-        Producer(work.bootstrap, options={"queue.buffering.max.messages": 1}) as producer,
+        open_producer(work.bootstrap, options={"queue.buffering.max.messages": 1}) as producer,
         anyio.create_task_group() as tasks,
     ):
         for n in range(50):
@@ -49,7 +60,7 @@ async def test_a_handler_sends_through_its_runs_producer(workload) -> None:
         await producer.send(ProducerRecord(work.target, key.encode(), value))
 
     config = Config(bootstrap_servers=work.bootstrap, group_id=work.group, offset_policy=resume_or_earliest)
-    async with Producer.from_config(config) as producer:
+    async with open_producer_from_config(config) as producer:
         await work.run_until_committed(potik.build_runtime(config, [router], context=producer))
     sent = read_committed(work.bootstrap, work.target, f"verify-{work.group}")
     assert sorted(int(record.key() or b"") for record in sent) == list(range(work.records))

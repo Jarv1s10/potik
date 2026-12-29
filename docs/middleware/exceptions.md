@@ -54,11 +54,11 @@ A dead letter keeps the failed record's key, value, and headers as raw bytes, ev
 To set other headers, pass a function that returns them:
 
 ```python
-from potik.middleware import ExceptionContext, dead_letter_headers
+from potik.middleware import HandlerFailure, dead_letter_headers
 
 
-def without_message(context: ExceptionContext[Exception]) -> list[tuple[str, str | None]]:
-    return [(name, value) for name, value in dead_letter_headers(context) if name != "potik.dlq.exception.message"]
+def without_message(failure: HandlerFailure[Exception]) -> list[tuple[str, str | None]]:
+    return [(name, value) for name, value in dead_letter_headers(failure) if name != "potik.dlq.exception.message"]
 
 
 on(Exception, dead_letter(dead_letters, headers=without_message))
@@ -79,7 +79,7 @@ exception_rules = [
 
 ## Writing a rule
 
-A rule is a function that takes an `ExceptionContext` with the `exception`, the input `record`, and the `attempt` number. It may be `async`. It returns one of these:
+A rule is a function that takes a `HandlerFailure` with the `exception`, the input `record`, and the `attempt` number. It may be `async`. It returns one of these:
 
 - `RetryAfter(seconds)` to call the handler again after `seconds`.
 - A list of records to commit in place of the handler's outputs.
@@ -89,8 +89,8 @@ A rule is a function that takes an `ExceptionContext` with the `exception`, the 
 This rule waits as long as a rate-limited API asks:
 
 ```python
-def respect_retry_after(context: ExceptionContext[RateLimited]) -> RetryAfter:
-    return RetryAfter(context.exception.retry_after)
+def respect_retry_after(failure: HandlerFailure[RateLimited]) -> RetryAfter:
+    return RetryAfter(failure.exception.retry_after)
 
 
 exception_rules = [

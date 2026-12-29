@@ -11,8 +11,6 @@ from typing import Any
 import anyio
 from confluent_kafka import Consumer, KafkaError, KafkaException, TopicPartition
 
-__all__: list[str] = []
-
 type _Call = Callable[[Consumer], None]
 
 # librdkafka 2.16.0 fails a watermark read, rather than retrying it, when it loses the connection, e.g. to an IPv6 address that the broker does not listen on, or destroys its broker handle, e.g. the bootstrap one. It also fails one for a partition that the topic gained since the client last read its metadata, although the group assigns the partition right away.
@@ -102,7 +100,7 @@ def _wake(consumer: Consumer) -> None:
     """Unblock `run_on_loop()` when the loop's work finishes."""
 
 
-def _watermarks(consumer: Consumer, position: TopicPartition, deadline: float) -> tuple[int, int]:
+def read_watermarks(consumer: Consumer, position: TopicPartition, deadline: float) -> tuple[int, int]:
     """Read the first and end offsets of `position`'s log from the broker by the monotonic `deadline`."""
     return _retrying(
         lambda timeout: consumer.get_watermark_offsets(position, timeout=timeout),
@@ -112,7 +110,9 @@ def _watermarks(consumer: Consumer, position: TopicPartition, deadline: float) -
     )
 
 
-def _committed(consumer: Consumer, partitions: list[TopicPartition], deadline: float) -> list[TopicPartition]:
+def read_committed_offsets(
+    consumer: Consumer, partitions: list[TopicPartition], deadline: float
+) -> list[TopicPartition]:
     """Read the group's committed offsets of `partitions` from its coordinator by the monotonic `deadline`."""
     return _retrying(
         lambda timeout: consumer.committed(partitions, timeout=timeout),

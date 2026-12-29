@@ -17,8 +17,8 @@ from confluent_kafka.admin import AdminClient
 
 import potik
 from potik import Config, ConsumerRecord, ProducerRecord, Router, RuntimeStatus, resume_or_earliest
-from potik.core import BaseMiddleware, RecordHandler, Runtime
-from potik.middleware import Rule
+from potik.core import Middleware, RecordHandler, Runtime
+from potik.middleware import ExceptionRule
 
 APP = Path(__file__).with_name("app.py")
 # The test broker's KIP-848 session timeout, instead of 45s. A killed member's partitions wait until it expires.
@@ -139,28 +139,28 @@ class Workload:
         self,
         handler: Callable[[ConsumerRecord], Awaitable[bytes | None]] | None = None,
         *,
-        middleware: Sequence[BaseMiddleware] = (),
-        key_concurrency: int | None = None,
+        middleware: Sequence[Middleware] = (),
+        max_concurrent_keys: int | None = None,
         **config,
     ) -> Runtime:
         """Make an in-process core service that copies each input to its partition of the output topic.
 
-        `handler` runs first on each input, and may return the output's value instead of the input's. `key_concurrency` runs the input by key.
+        `handler` runs first on each input, and may return the output's value instead of the input's. `max_concurrent_keys` runs the input by key.
         """
         return Runtime(
             self.config(**config),
             [self.source],
             self._copy(handler),
             middleware=middleware,
-            key_concurrency={self.source: key_concurrency} if key_concurrency else None,
+            max_concurrent_keys={self.source: max_concurrent_keys} if max_concurrent_keys else None,
         )
 
     def typed(
         self,
         handler: Callable[[ConsumerRecord], Awaitable[bytes | None]] | None = None,
         *,
-        middleware: Sequence[BaseMiddleware] = (),
-        exception_rules: Sequence[Rule[Exception]] = (),
+        middleware: Sequence[Middleware] = (),
+        exception_rules: Sequence[ExceptionRule[Exception]] = (),
         **config,
     ) -> Runtime:
         """Make a runtime with `potik.build_runtime()` that copies like `runtime()`, with a router's handler."""
@@ -207,7 +207,7 @@ def app_command(
     instance_id: str | None = None,
     crash_mid_transaction: bool = False,
     seed: int | None = None,
-    key_concurrency: int | None = None,
+    max_concurrent_keys: int | None = None,
     **config: int,
 ) -> tuple[list[str], dict[str, str]]:
     """Return the command and environment of one deployed app instance (`app.py`)."""
@@ -218,8 +218,8 @@ def app_command(
         env["POTIK_CRASH_MID_TRANSACTION"] = "1"
     if seed is not None:
         env["POTIK_SEED"] = str(seed)
-    if key_concurrency is not None:
-        env["POTIK_KEY_CONCURRENCY"] = str(key_concurrency)
+    if max_concurrent_keys is not None:
+        env["POTIK_KEY_CONCURRENCY"] = str(max_concurrent_keys)
     command = [sys.executable, str(APP), workload.bootstrap, workload.source, workload.target, workload.group]
     return [*command, str(sleep_ms), *(f"{name}={value}" for name, value in config.items())], env
 

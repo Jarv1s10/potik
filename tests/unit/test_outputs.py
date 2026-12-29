@@ -8,7 +8,7 @@ from confluent_kafka import KafkaError, KafkaException, Message, Producer
 
 from potik import Config, InvalidOutputError, ProducerRecord, Runtime
 from potik.core import ConsumerRecord
-from potik.core.outputs import _check_outputs, _message_bytes
+from potik.core._outputs import check_outputs, message_bytes
 
 LIMIT = 1_000_000
 
@@ -37,13 +37,13 @@ def produce(client: Producer, record: ProducerRecord) -> None:
     ],
 )
 def test_the_size_check_draws_the_line_where_librdkafka_does(client: Producer, headers: Any) -> None:
-    room = LIMIT - _message_bytes(ProducerRecord("t", b"key", b"", headers))
+    room = LIMIT - message_bytes(ProducerRecord("t", b"key", b"", headers))
     largest = ProducerRecord("t", b"key", b"v" * room, headers)
-    _check_outputs([largest], "the handler", LIMIT)
+    check_outputs([largest], "the handler", LIMIT)
     produce(client, largest)
     too_large = largest._replace(value=b"v" * (room + 1))
     with pytest.raises(InvalidOutputError, match="1000001 bytes to 't', above the producer's message.max.bytes"):
-        _check_outputs([too_large], "the handler", LIMIT)
+        check_outputs([too_large], "the handler", LIMIT)
     with pytest.raises(KafkaException) as raised:
         produce(client, too_large)
     assert raised.value.args[0].code() == KafkaError.MSG_SIZE_TOO_LARGE
@@ -76,14 +76,14 @@ def test_what_the_client_refuses_is_an_invalid_output(client: Producer, fields: 
     with pytest.raises((TypeError, ValueError, OverflowError)):
         produce(client, record)
     with pytest.raises(InvalidOutputError, match="the handler returned an invalid record"):
-        _check_outputs([record], "the handler", LIMIT)
+        check_outputs([record], "the handler", LIMIT)
 
 
 @pytest.mark.parametrize("header", [("a", "\ud800"), ("\ud800", b"1"), (b"a", b"1")], ids=ascii)
 def test_a_header_that_the_client_mishandles_is_an_invalid_output(header: Any) -> None:
     """The client crashes the process on a lone surrogate, which UTF-8 cannot encode, and sends the name `b"a"` as the text `b'a'`."""
     with pytest.raises(InvalidOutputError, match="surrogates not allowed|a header takes a str name"):
-        _check_outputs([VALID._replace(headers=[header])], "the handler", LIMIT)
+        check_outputs([VALID._replace(headers=[header])], "the handler", LIMIT)
 
 
 @pytest.mark.parametrize("options", ["options", "producer_options"])

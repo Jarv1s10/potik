@@ -3,10 +3,9 @@
 import logging
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import contextmanager
-from types import TracebackType
-from typing import Any, Self
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any
 from uuid import uuid4
 
 import anyio
@@ -14,14 +13,9 @@ import anyio.lowlevel
 from anyio.lowlevel import EventLoopToken
 from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaError, KafkaException, TopicPartition
 
-from potik.core.config import _client_config
-from potik.core.consumer import _watermarks
+from potik.core._consumer import read_watermarks
+from potik.core.config import check_options, client_options
 from potik.core.types import ConsumerRecord
-
-__all__ = [
-    "PendingReply",
-    "ReplyListener",
-]
 
 logger = logging.getLogger(__name__)
 
@@ -81,52 +75,15 @@ class PendingReply:
 class ReplyListener:
     """Hands each reply from a reply topic to the request in this process that awaits it.
 
-    Every process that sends requests, e.g. each replica of an API, reads every partition of the reply topic itself. The consumer belongs to no group and commits nothing. It reads from the end of each partition, as it is when the listener opens, so it never reads a reply to a request from an earlier process. It reads with `read_committed`, so a transactional responder's reply arrives once its request's offset commits.
-
-    The listener does not send requests, and potik sets no convention for correlation IDs. The caller puts each request's ID wherever its responder reads it, e.g. a header or a field of the value, and the responder copies it to its reply, where `correlate` reads it.
-
-    A reply that arrives while nothing awaits it is dropped, e.g. after its request timed out, or one to another process. A request that times out may still be handled. A responder that runs it again sends another reply, and only the first one counts. A reply whose correlation ID `correlate` cannot read is logged and dropped.
-
-    Open it once with `async with`, e.g. in an API's lifespan, before the API takes requests. Once it opens, it reads every reply to a request that the process sends. Exiting fails the requests that still await a reply. After a fatal consumer error, every awaited and later request fails. Check `failure` in a liveness probe to restart the process then.
-
-    Args:
-        reply_topic: The topic that the responders reply to.
-        bootstrap_servers: The cluster's bootstrap servers.
-        correlate: Returns a reply's correlation ID, or None if it has none. It runs on the listener's thread for every record of the reply topic, so it must be thread-safe and fast.
-        options: librdkafka consumer options, e.g. TLS or SASL. `group.id` defaults to `potik-reply-listener`. The consumer never joins the group or commits its offsets, but the client requires one, and its ACL may need to allow it.
-
-    Raises:
-        ValueError: If `options` override a setting that the listener owns.
+    Open one with `open_reply_listener()`. After a fatal consumer error, every awaited and later request fails. Check `failure` in a liveness probe to restart the process then.
     """
 
-    def __init__(
-        self,
-        reply_topic: str,
-        *,
-        bootstrap_servers: str,
-        correlate: Callable[[ConsumerRecord], str | None],
-        options: Mapping[str, Any] | None = None,
-    ) -> None:
-        options = dict(options or {})
-        if conflicts := _LISTENER_OWNED.intersection(options):
-            raise ValueError(f"options cannot include settings that the reply listener manages: {sorted(conflicts)}")
+    def __init__(self, reply_topic: str, read_correlation_id: Callable[[ConsumerRecord], str | None]) -> None:
         self._topic = reply_topic
-        self._config = {
-            "group.id": "potik-reply-listener",
-            **_client_config(bootstrap_servers, options),
-            "enable.auto.commit": False,
-            "enable.auto.offset.store": False,
-            "enable.partition.eof": False,
-            "isolation.level": "read_committed",
-            "auto.offset.reset": "latest",
-        }
-        self._correlate = correlate
+        self._read_correlation_id = read_correlation_id
         self._waiting: dict[str, PendingReply] = {}
         self._failure: KafkaException | None = None
-        self._entered = False
-        self._open = False
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._closed = False
 
     @property
     def failure(self) -> KafkaException | None:
@@ -143,12 +100,12 @@ class ReplyListener:
             correlation_id: The request's ID, unique among this process's requests. Defaults to a new UUID.
 
         Raises:
-            RuntimeError: If the listener is not open.
+            RuntimeError: If the listener is closed.
             KafkaException: If the listener failed.
             ValueError: If another block in this process awaits the same ID.
         """
-        if not self._open:
-            raise RuntimeError("the reply listener is not open, so enter it with async with first")
+        if self._closed:
+            raise RuntimeError("the reply listener is closed")
         if self._failure is not None:
             raise KafkaException(self._failure.args[0])
         correlation_id = uuid4().hex if correlation_id is None else correlation_id
@@ -160,59 +117,11 @@ class ReplyListener:
         finally:
             del self._waiting[correlation_id]
 
-    async def __aenter__(self) -> Self:
-        if self._entered:
-            raise RuntimeError("a reply listener opens only once, so make a new one to open again")
-        self._entered = True
-        consumer = Consumer(self._config)
-        try:
-            await anyio.to_thread.run_sync(self._assign_at_end, consumer)
-        except BaseException:
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(consumer.close)
-            raise
-        self._thread = threading.Thread(
-            target=self._read,
-            args=(consumer, anyio.lowlevel.current_token()),
-            name="potik-reply-listener",
-            daemon=True,  # Only for an owner that never exits: the exit joins it.
-        )
-        self._thread.start()
-        self._open = True
-        return self
-
-    async def __aexit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
-    ) -> None:
-        """Stop reading replies, close the consumer, and fail the requests that still await a reply."""
-        assert self._thread is not None
-        self._open = False
-        self._stop.set()
-        with anyio.CancelScope(shield=True):
-            await anyio.to_thread.run_sync(self._thread.join)
-        for pending in self._waiting.values():
-            pending._settle(None, RuntimeError("the reply listener closed before the reply arrived"))
-
-    def _assign_at_end(self, consumer: Consumer) -> None:
-        """Assign every partition of the reply topic at its end offset, which a reply to a later request follows."""
-        assigned = []
-        for partition in self._partitions(consumer, _METADATA_TIMEOUT):
-            deadline = time.monotonic() + _METADATA_TIMEOUT
-            _, end = _watermarks(consumer, TopicPartition(self._topic, partition), deadline)
-            assigned.append(TopicPartition(self._topic, partition, end))
-        consumer.assign(assigned)
-
-    def _partitions(self, consumer: Consumer, timeout: float) -> set[int]:
-        metadata = consumer.list_topics(self._topic, timeout=timeout).topics[self._topic]
-        if metadata.error is not None:
-            raise KafkaException(metadata.error)
-        return set(metadata.partitions)
-
-    def _read(self, consumer: Consumer, loop: EventLoopToken) -> None:
+    def _read(self, consumer: Consumer, stop: threading.Event, loop: EventLoopToken) -> None:
         """Read replies on the listener's thread, and hand each poll's awaited ones to the event loop at once."""
         try:
             refreshed = time.monotonic()
-            while not self._stop.is_set():
+            while not stop.is_set():
                 arrived = []
                 # consume() waits for a full batch, so block only for the first record.
                 if records := consumer.consume(1, _POLL_TIMEOUT):
@@ -232,7 +141,7 @@ class ReplyListener:
                 if time.monotonic() - refreshed > _REFRESH_INTERVAL:
                     refreshed = time.monotonic()
                     try:
-                        self._assign_new(consumer)
+                        _assign_new_partitions(consumer, self._topic)
                     except KafkaException as exc:  # e.g. an outage, so the next refresh tries again
                         logger.warning("Could not look for new partitions of %s: %s", self._topic, exc)
         except Exception as exc:
@@ -246,9 +155,9 @@ class ReplyListener:
             consumer.close()
 
     def _correlation_id(self, record: ConsumerRecord) -> str | None:
-        """Return the record's correlation ID, or None if `correlate` finds none or fails."""
+        """Return the record's correlation ID, or None if `read_correlation_id` finds none or fails."""
         try:
-            return self._correlate(record)
+            return self._read_correlation_id(record)
         except Exception:
             logger.warning(
                 "Dropped a reply from %s [%d] at offset %d, whose correlation ID could not be read",
@@ -259,12 +168,6 @@ class ReplyListener:
             )
             return None
 
-    def _assign_new(self, consumer: Consumer) -> None:
-        """Assign partitions that the reply topic gained since the listener opened, from their start."""
-        assigned = {position.partition for position in consumer.assignment()}
-        if new := self._partitions(consumer, _REFRESH_TIMEOUT) - assigned:
-            consumer.incremental_assign([TopicPartition(self._topic, p, OFFSET_BEGINNING) for p in sorted(new)])
-
     def _settle(self, arrived: Iterable[tuple[str, ConsumerRecord]]) -> None:
         for correlation_id, record in arrived:
             if (pending := self._waiting.get(correlation_id)) is not None:
@@ -274,3 +177,96 @@ class ReplyListener:
         self._failure = failure
         for pending in self._waiting.values():
             pending._settle(None, KafkaException(failure.args[0]))
+
+
+@asynccontextmanager
+async def open_reply_listener(
+    reply_topic: str,
+    *,
+    bootstrap_servers: str,
+    read_correlation_id: Callable[[ConsumerRecord], str | None],
+    options: Mapping[str, Any] | None = None,
+) -> AsyncGenerator[ReplyListener]:
+    """Open a `ReplyListener`, and close it when the `async with` block exits.
+
+    Every process that sends requests, e.g. each replica of an API, reads every partition of the reply topic itself. The consumer belongs to no group and commits nothing. It reads from the end of each partition, as it is when the listener opens, so it never reads a reply to a request from an earlier process. It reads with `read_committed`, so a transactional responder's reply arrives once its request's offset commits.
+
+    The listener does not send requests, and potik sets no convention for correlation IDs. The caller puts each request's ID wherever its responder reads it, e.g. a header or a field of the value, and the responder copies it to its reply, where `read_correlation_id` reads it.
+
+    A reply that arrives while nothing awaits it is dropped, e.g. after its request timed out, or one to another process. A request that times out may still be handled. A responder that runs it again sends another reply, and only the first one counts. A reply whose correlation ID `read_correlation_id` cannot read is logged and dropped.
+
+    Open it before the process sends requests, e.g. in an API's lifespan, before the API takes requests. Once it opens, it reads every reply to a request that the process sends. Exiting fails the requests that still await a reply.
+
+    Args:
+        reply_topic: The topic that the responders reply to.
+        bootstrap_servers: The cluster's bootstrap servers.
+        read_correlation_id: Returns a reply's correlation ID, or None if it has none. It runs on the listener's thread for every record of the reply topic, so it must be thread-safe and fast.
+        options: librdkafka consumer options, e.g. TLS or SASL. `group.id` defaults to `potik-reply-listener`. The consumer never joins the group or commits its offsets, but the client requires one, and its ACL may need to allow it.
+
+    Yields:
+        The open listener.
+
+    Raises:
+        KafkaException: If the reply topic is missing, or no broker answers.
+        ValueError: If `options` override a setting that the listener owns.
+    """
+    options = check_options(options, _LISTENER_OWNED, "options", "the reply listener")
+    consumer = Consumer(
+        {
+            "group.id": "potik-reply-listener",
+            **client_options(bootstrap_servers, options),
+            "enable.auto.commit": False,
+            "enable.auto.offset.store": False,
+            "enable.partition.eof": False,
+            "isolation.level": "read_committed",
+            "auto.offset.reset": "latest",
+        }
+    )
+    try:
+        await anyio.to_thread.run_sync(_assign_at_end, consumer, reply_topic)
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(consumer.close)
+        raise
+    listener = ReplyListener(reply_topic, read_correlation_id)
+    stop = threading.Event()
+    reader = threading.Thread(
+        target=listener._read,
+        args=(consumer, stop, anyio.lowlevel.current_token()),
+        name="potik-reply-listener",
+        daemon=True,  # Only for an owner that never exits: the exit joins it.
+    )
+    reader.start()  # It closes the consumer when it ends.
+    try:
+        yield listener
+    finally:
+        listener._closed = True
+        stop.set()
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(reader.join)
+        for pending in listener._waiting.values():
+            pending._settle(None, RuntimeError("the reply listener closed before the reply arrived"))
+
+
+def _assign_at_end(consumer: Consumer, topic: str) -> None:
+    """Assign every partition of the reply topic at its end offset, which a reply to a later request follows."""
+    assigned = []
+    for partition in _partitions(consumer, topic, _METADATA_TIMEOUT):
+        deadline = time.monotonic() + _METADATA_TIMEOUT
+        _, end = read_watermarks(consumer, TopicPartition(topic, partition), deadline)
+        assigned.append(TopicPartition(topic, partition, end))
+    consumer.assign(assigned)
+
+
+def _assign_new_partitions(consumer: Consumer, topic: str) -> None:
+    """Assign partitions that the reply topic gained since the listener opened, from their start."""
+    assigned = {position.partition for position in consumer.assignment()}
+    if new := _partitions(consumer, topic, _REFRESH_TIMEOUT) - assigned:
+        consumer.incremental_assign([TopicPartition(topic, partition, OFFSET_BEGINNING) for partition in sorted(new)])
+
+
+def _partitions(consumer: Consumer, topic: str, timeout: float) -> set[int]:
+    metadata = consumer.list_topics(topic, timeout=timeout).topics[topic]
+    if metadata.error is not None:
+        raise KafkaException(metadata.error)
+    return set(metadata.partitions)

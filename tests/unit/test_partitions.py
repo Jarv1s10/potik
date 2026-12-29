@@ -8,7 +8,8 @@ import pytest
 from confluent_kafka import OFFSET_INVALID, KafkaError, KafkaException, Message, TopicPartition
 
 from potik.core import ConsumerRecord, ProducerRecord
-from potik.core.partitions import POLL_TIMEOUT, Fetch, Partition, Partitions, _record_bytes
+from potik.core._partition import Partition
+from potik.core._partitions import POLL_TIMEOUT, Fetch, Partitions, record_bytes
 
 pytestmark = pytest.mark.anyio
 
@@ -18,7 +19,7 @@ def tp(partition: int, offset: int = OFFSET_INVALID) -> TopicPartition:
 
 
 VALUE = b"x" * 1000
-RECORD = _record_bytes(Message(value=VALUE))
+RECORD = record_bytes(Message(value=VALUE))
 # A share of 40 records for one partition: a fetch of 20, pause above 20, resume at 10.
 BUDGET = 40 * RECORD
 
@@ -64,7 +65,7 @@ async def test_a_buffer_is_measured_in_bytes_and_a_fetch_takes_records_of_the_pr
     partitions = Partitions(max_buffered_bytes=BUDGET)
     partitions.assign([tp(0)])
     await promptly_fetch(partitions)
-    large = b"x" * (2 * RECORD - _record_bytes(Message()))  # A record of two test records' bytes.
+    large = b"x" * (2 * RECORD - record_bytes(Message()))  # A record of two test records' bytes.
     partitions.buffer(records(0, 11, large))  # 22 records' bytes, above the pause threshold of 20.
     assert partitions.fetch_size == 10
     assert (await promptly_fetch(partitions)).pause == [tp(0)]
@@ -215,23 +216,23 @@ async def test_an_end_past_the_committed_offset_commits_once_nothing_is_buffered
     assert partitions.buffer([end(0, 5)]) == ([], [])  # librdkafka reports an end again after a pause.
 
 
-@pytest.mark.parametrize("key_concurrency", [None, {"t": 10}], ids=["sequential", "by key"])
-async def test_an_end_reached_before_its_records_are_handled_commits_with_the_last_one(key_concurrency) -> None:
-    partitions = Partitions(max_buffered_bytes=BUDGET, key_concurrency=key_concurrency)
+@pytest.mark.parametrize("max_concurrent_keys", [None, {"t": 10}], ids=["sequential", "by key"])
+async def test_an_end_reached_before_its_records_are_handled_commits_with_the_last_one(max_concurrent_keys) -> None:
+    partitions = Partitions(max_buffered_bytes=BUDGET, max_concurrent_keys=max_concurrent_keys)
     (partition,) = partitions.assign([tp(0, 0)]).partitions
     assert partitions.buffer([*records(0, 3), end(0, 5)]) == ([], [])
     assert await handle(partition) == [1, 2, 5]
 
-    partitions = Partitions(max_buffered_bytes=BUDGET, key_concurrency=key_concurrency)
+    partitions = Partitions(max_buffered_bytes=BUDGET, max_concurrent_keys=max_concurrent_keys)
     (partition,) = partitions.assign([tp(0, 0)]).partitions
     first, *_, last = records(0, 9)
     partitions.buffer([first, end(0, 5), last])  # More records came after the end.
     assert await handle(partition) == [1, 9]
 
 
-@pytest.mark.parametrize("key_concurrency", [None, {"t": 10}], ids=["sequential", "by key"])
-async def test_an_end_never_commits_past_a_record_that_failed(key_concurrency) -> None:
-    partitions = Partitions(max_buffered_bytes=BUDGET, key_concurrency=key_concurrency)
+@pytest.mark.parametrize("max_concurrent_keys", [None, {"t": 10}], ids=["sequential", "by key"])
+async def test_an_end_never_commits_past_a_record_that_failed(max_concurrent_keys) -> None:
+    partitions = Partitions(max_buffered_bytes=BUDGET, max_concurrent_keys=max_concurrent_keys)
     (partition,) = partitions.assign([tp(0, 0)]).partitions
     partitions.buffer([*records(0, 3), end(0, 5)])
     assert await handle(partition, failing=2) == [1, 2]

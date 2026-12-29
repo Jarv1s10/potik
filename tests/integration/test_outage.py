@@ -7,7 +7,7 @@ import time
 import pytest
 from confluent_kafka import Consumer
 
-import potik.core.consumer
+import potik.core._consumer
 
 pytestmark = pytest.mark.slow
 
@@ -78,6 +78,6 @@ async def test_assignment_survives_a_stalled_coordinator(workload, broker, monke
                 threading.Timer(15, broker.unpause).start()
             return super().committed(partitions, timeout=timeout)
 
-    monkeypatch.setattr(potik.core.consumer, "Consumer", StallingConsumer)
+    monkeypatch.setattr(potik.core._consumer, "Consumer", StallingConsumer)
     await work.run_until_committed(work.runtime())
     work.assert_exactly_once()
