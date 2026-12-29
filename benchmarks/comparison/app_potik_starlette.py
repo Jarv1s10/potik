@@ -1,6 +1,6 @@
 # /// script
 # requires-python = "==3.12.*"
-# dependencies = ["potik", "confluent-kafka==2.16.0", "starlette", "uvicorn"]
+# dependencies = ["potik", "confluent-kafka==2.16.2", "starlette", "uvicorn"]
 # [tool.uv.sources]
 # potik = { path = "../..", editable = true }
 # ///
