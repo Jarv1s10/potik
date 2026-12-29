@@ -1,6 +1,6 @@
 # /// script
 # requires-python = "==3.12.*"
-# dependencies = ["confluent-kafka==2.16.0", "testcontainers>=4.15.0", "psutil>=7.0.0"]
+# dependencies = ["confluent-kafka==2.16.2", "testcontainers>=4.15.0", "psutil>=7.0.0"]
 # ///
 """Compare Kafka frameworks on a workload shaped like production: hundreds of partitions, I/O-bound handlers, and 1KB JSON records.
 
