@@ -26,19 +26,18 @@ podman compose -f examples/tracing/compose.yml down
 
 Each request gets its own status: `200` with `{"ok": true}`, or `422` with `{"ok": false}` for the one update in five that the updater rejects.
 
-## Other ways to correlate
+## Other places for the correlation ID
 
-potik leaves the correlation ID's place to the app. Here the API sends it in a `correlation-id` header, and the updater copies it to its reply. It can also travel in the records' values, or in an HTTP call that makes a service reply to Kafka. `correlate` then reads it from wherever the reply carries it:
+potik leaves the correlation ID's place to the app. Here the API sends it in a `correlation-id` header, and the updater copies it to its reply. It can also travel in the records' values, or in an HTTP call that makes a service reply to Kafka. `read_correlation_id` then reads it from wherever the reply carries it:
 
 ```python
 def job_id(record: ConsumerRecord) -> str | None:
     return json.loads(record.value() or b"{}").get("job_id")
 
 
-listener = ReplyListener("jobs.status", bootstrap_servers=BOOTSTRAP, correlate=job_id)
-
-with listener.expect() as pending:
-    await scheduler.schedule(job_id=pending.correlation_id, fields=fields)
-    with anyio.fail_after(30):
-        status = await pending.wait()
+async with open_reply_listener("jobs.status", bootstrap_servers=BOOTSTRAP, read_correlation_id=job_id) as listener:
+    with listener.expect() as pending:
+        await scheduler.schedule(job_id=pending.correlation_id, fields=fields)
+        with anyio.fail_after(30):
+            status = await pending.wait()
 ```

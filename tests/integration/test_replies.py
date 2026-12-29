@@ -1,5 +1,6 @@
 """Request-reply against a real broker, with a transactional responder."""
 
+from contextlib import AbstractAsyncContextManager
 from functools import partial
 from typing import Annotated
 
@@ -14,10 +15,11 @@ from potik import (
     ConsumerRecord,
     Header,
     Key,
-    Producer,
     ProducerRecord,
     ReplyListener,
     Router,
+    open_producer,
+    open_reply_listener,
     resume_or_earliest,
 )
 from potik.core import replies as replies_module
@@ -29,8 +31,8 @@ def request_id(record: ConsumerRecord) -> str | None:
     return next((value.decode() for name, value in record.headers() or () if name == "request-id" and value), None)
 
 
-def listener(topic: str, bootstrap: str) -> ReplyListener:
-    return ReplyListener(topic, bootstrap_servers=bootstrap, correlate=request_id)
+def listener(topic: str, bootstrap: str) -> AbstractAsyncContextManager[ReplyListener]:
+    return open_reply_listener(topic, bootstrap_servers=bootstrap, read_correlation_id=request_id)
 
 
 async def test_each_replica_gets_its_own_replies(workload) -> None:
@@ -48,7 +50,7 @@ async def test_each_replica_gets_its_own_replies(workload) -> None:
     answers: dict[bytes, bytes | None] = {}
     async with (
         anyio.create_task_group() as tasks,
-        Producer(work.bootstrap) as producer,
+        open_producer(work.bootstrap) as producer,
         listener(work.target, work.bootstrap) as first,
         listener(work.target, work.bootstrap) as second,
     ):

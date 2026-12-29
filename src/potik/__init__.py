@@ -6,9 +6,9 @@ Declare each `Topic` with the types and serdes of its keys and values, register 
 from potik.build import build_runtime
 from potik.core.config import Config
 from potik.core.errors import InvalidOutputError, PermanentError, PotikError
-from potik.core.offsets import OffsetContext, OffsetPolicy, resume_or_earliest, resume_or_fail, resume_or_latest
-from potik.core.producer import Producer
-from potik.core.replies import PendingReply, ReplyListener
+from potik.core.offsets import OffsetPolicy, PartitionOffsets, resume_or_earliest, resume_or_fail, resume_or_latest
+from potik.core.producer import Producer, open_producer, open_producer_from_config
+from potik.core.replies import PendingReply, ReplyListener, open_reply_listener
 from potik.core.runtime import Runtime
 from potik.core.types import (
     ConsumerRecord,
@@ -33,9 +33,9 @@ __all__ = [
     "Header",
     "InvalidOutputError",
     "Key",
-    "OffsetContext",
     "OffsetPolicy",
     "OutputTopic",
+    "PartitionOffsets",
     "PendingReply",
     "PermanentError",
     "PotikError",
@@ -49,6 +49,9 @@ __all__ = [
     "Topic",
     "TopicCheckError",
     "build_runtime",
+    "open_producer",
+    "open_producer_from_config",
+    "open_reply_listener",
     "resume_or_earliest",
     "resume_or_fail",
     "resume_or_latest",

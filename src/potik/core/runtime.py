@@ -14,26 +14,23 @@ from anyio.abc import TaskGroup, TaskStatus
 from confluent_kafka import Consumer, KafkaException, Message, TopicPartition
 
 from potik.core import health
-from potik.core.committer import Committer
-from potik.core.config import Config
-from potik.core.consumer import ConsumerThread, _committed, _watermarks
+from potik.core._committer import Committer
+from potik.core._consumer import ConsumerThread, read_committed_offsets, read_watermarks
+from potik.core._partition import Partition, cancel_requested
+from potik.core._partitions import Fetch, Partitions
+from potik.core.config import Config, consumer_options, max_message_bytes
 from potik.core.errors import PartitionsLostError, UnexpectedCancellationError
 from potik.core.middleware import (
-    BaseMiddleware,
+    Middleware,
     RunScope,
-    _chain,
-    _checked,
-    _enter_lifespans,
-    _middleware_tuple,
+    enter_lifespans,
+    middleware_tuple,
+    with_output_check,
+    wrap_in_middleware,
 )
-from potik.core.offsets import OffsetContext, _resolve_offset
-from potik.core.partitions import Fetch, Partition, Partitions, _cancel_requested
-from potik.core.topics import _validate_topics
+from potik.core.offsets import PartitionOffsets, pick_start_offset
+from potik.core.topics import validate_topic_names
 from potik.core.types import RecordHandler, RuntimeStatus
-
-__all__ = [
-    "Runtime",
-]
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +41,7 @@ _handling_signals = False
 class Runtime:
     """Consumes topics, calls a handler for each record, and commits its outputs with the record's offset.
 
-    Each transaction produces a batch of outputs and commits their input records' offsets atomically, so each record's outputs appear exactly once to `read_committed` readers. A run uses one consumer, with the `consumer` group protocol of Kafka 4.0+, and one transactional producer. Each assigned partition handles its records one at a time, in offset order, unless its topic runs by key (see `key_concurrency`), and partitions run concurrently. The consumer keeps polling while handlers run, so a slow handler does not make it leave the group.
+    Each transaction produces a batch of outputs and commits their input records' offsets atomically, so each record's outputs appear exactly once to `read_committed` readers. A run uses one consumer, with the `consumer` group protocol of Kafka 4.0+, and one transactional producer. Each assigned partition handles its records one at a time, in offset order, unless its topic runs by key (see `max_concurrent_keys`), and partitions run concurrently. The consumer keeps polling while handlers run, so a slow handler does not make it leave the group.
 
     On a revocation or shutdown, the runtime lets in-flight handlers finish within a grace period, then cancels them, and commits the handled records before it gives up the partitions. A failure of one partition stops it (see `Config.stop_failed_partitions`). Any other failure, e.g. a failed transaction or lost partitions, stops the run without committing more, and the uncommitted records run again on the next run.
 
@@ -56,12 +53,12 @@ class Runtime:
         config: The runtime limits and client options.
         topics: The names of the topics to subscribe to.
         handler: Returns the outputs of one record of any of `topics`, as a list or tuple of `ProducerRecord`s. Any other result, or a record that the producer cannot take, e.g. one larger than its `message.max.bytes`, raises `InvalidOutputError` from the handler call, so middleware handles it like any other handler exception.
-        middleware: Middleware instances, outermost first (see `BaseMiddleware`). Put a `TopicCheckMiddleware` first to check that the topics exist before the run starts, and a `ConcurrencyMiddleware` last to limit concurrent handler calls.
-        key_concurrency: The topics whose records run concurrently by key, each with the maximum number of its keys whose records run at once, across its partitions. While keys wait for their turn, a key with more records takes turns with them, so that every partition makes progress. Records with the same key run one at a time, in offset order, and records with other keys run concurrently. All records with a null key count as one key. A key is in progress while its records run, including their retries' backoff, so the limit is not a pool of handler calls: limit those with a `ConcurrencyMiddleware`. A record that finishes before an earlier record of its partition waits for it, with its outputs, so that the committed offset never skips an unfinished record. Records count toward `Config.max_buffered_bytes` until they go to a transaction, so a slow record pauses its partition once the finished records behind it fill the partition's share. A handler failure stops the partition at the lowest failed record, cancels the running records above it, and lets the records below it run, unless `Config.stop_failed_partitions` is off, in which case it cancels them all and fails the run. The records of other topics run one at a time per partition.
+        middleware: Middleware instances, outermost first (see `Middleware`). Put a `TopicCheckMiddleware` first to check that the topics exist before the run starts, and a `ConcurrencyMiddleware` last to limit concurrent handler calls.
+        max_concurrent_keys: The topics whose records run concurrently by key, each with the maximum number of its keys whose records run at once, across its partitions. While keys wait for their turn, a key with more records takes turns with them, so that every partition makes progress. Records with the same key run one at a time, in offset order, and records with other keys run concurrently. All records with a null key count as one key. A key is in progress while its records run, including their retries' backoff, so the limit is not a pool of handler calls: limit those with a `ConcurrencyMiddleware`. A record that finishes before an earlier record of its partition waits for it, with its outputs, so that the committed offset never skips an unfinished record. Records count toward `Config.max_buffered_bytes` until they go to a transaction, so a slow record pauses its partition once the finished records behind it fill the partition's share. A handler failure stops the partition at the lowest failed record, cancels the running records above it, and lets the records below it run, unless `Config.stop_failed_partitions` is off, in which case it cancels them all and fails the run. The records of other topics run one at a time per partition.
 
     Raises:
-        ValueError: If `topics` is empty, a topic name is invalid, or `key_concurrency` names a topic outside `topics` or a limit that is not a positive integer.
-        TypeError: If `topics` is a string, or a middleware is not a `BaseMiddleware` instance.
+        ValueError: If `topics` is empty, a topic name is invalid, or `max_concurrent_keys` names a topic outside `topics` or a limit that is not a positive integer.
+        TypeError: If `topics` is a string, or a middleware is not a `Middleware` instance.
     """
 
     def __init__(
@@ -70,25 +67,25 @@ class Runtime:
         topics: Iterable[str],
         handler: RecordHandler,
         *,
-        middleware: Iterable[BaseMiddleware] = (),
-        key_concurrency: Mapping[str, int] | None = None,
+        middleware: Iterable[Middleware] = (),
+        max_concurrent_keys: Mapping[str, int] | None = None,
     ) -> None:
         self._config = config
-        self._topics = tuple(dict.fromkeys(_validate_topics(topics)))
+        self._topics = tuple(dict.fromkeys(validate_topic_names(topics)))
         if not self._topics:
             raise ValueError("a runtime needs at least one topic")
-        key_concurrency = dict(key_concurrency or {})
-        for topic, limit in key_concurrency.items():
+        max_concurrent_keys = dict(max_concurrent_keys or {})
+        for topic, limit in max_concurrent_keys.items():
             if topic not in self._topics:
-                raise ValueError(f"key_concurrency names topic {topic!r}, which is not among the runtime's topics")
+                raise ValueError(f"max_concurrent_keys names topic {topic!r}, which is not among the runtime's topics")
             if type(limit) is not int or limit < 1:
-                raise ValueError(f"the key concurrency of topic {topic!r} must be a positive integer, got {limit!r}")
-        self._middleware = _middleware_tuple(middleware)
-        max_message_bytes = config._max_message_bytes()
-        checked = _checked(handler, "the handler", max_message_bytes)
-        chain = cast(RecordHandler, _chain(self._middleware, "handle", checked))
+                raise ValueError(f"max_concurrent_keys of topic {topic!r} must be a positive integer, got {limit!r}")
+        self._middleware = middleware_tuple(middleware)
+        max_bytes = max_message_bytes(config)
+        checked = with_output_check(handler, "the handler", max_bytes)
+        chain = cast(RecordHandler, wrap_in_middleware(self._middleware, "handle", checked))
         # Middleware may replace the handler's outputs, so check them again.
-        self._handler = chain if chain is checked else _checked(chain, "handle middleware", max_message_bytes)
+        self._handler = chain if chain is checked else with_output_check(chain, "handle middleware", max_bytes)
         self._started = False
         self._rebalance_timeout = config.rebalance_timeout_ms / 1000
         self._consumer: ConsumerThread | None = None
@@ -97,7 +94,7 @@ class Runtime:
         self._partitions = Partitions(
             config.max_buffered_bytes,
             stop_failed_partitions=config.stop_failed_partitions,
-            key_concurrency=key_concurrency,
+            max_concurrent_keys=max_concurrent_keys,
         )
         self._finishing: set[Partition] = set()  # revoked or draining partitions whose handlers may still run
         self._stopping = False  # no new work: stop polling and drain
@@ -116,8 +113,8 @@ class Runtime:
         """
         committer = self._committer
         return RuntimeStatus(
-            running=self._ready.is_set() and not self._stopping and not self._stopped.is_set(),
-            polled_at=self._polled_at,
+            is_running=self._ready.is_set() and not self._stopping and not self._stopped.is_set(),
+            last_polled_at=self._polled_at,
             oldest_uncommitted_at=None if committer is None else committer.oldest_uncommitted_at,
             failure=self._failure,
             partitions=self._partitions.status(),
@@ -176,7 +173,7 @@ class Runtime:
     async def _run(self, task_status: TaskStatus[None]) -> None:
         # Set here, after the signal receiver is installed, so a run that fails to install one can run again without it.
         self._started = True
-        async with _enter_lifespans(
+        async with enter_lifespans(
             self._middleware,
             RunScope(
                 config=self._config,
@@ -216,7 +213,7 @@ class Runtime:
             try:
                 await function()
             except anyio.get_cancelled_exc_class() as exc:
-                if _cancel_requested():
+                if cancel_requested():
                     raise
                 # Raised as it is, it would cancel the run's other tasks without failing the run.
                 error = UnexpectedCancellationError("a run's task raised a cancellation that potik did not request")
@@ -232,15 +229,15 @@ class Runtime:
         # External cancellation only requests a stop. Interrupting a Kafka call or the graceful drain halfway is unsafe.
         with anyio.CancelScope(shield=True):
             try:
-                self._consumer = consumer = ConsumerThread(self._config._consumer_config())
+                self._consumer = consumer = ConsumerThread(consumer_options(self._config))
                 self._committer = committer = Committer(self._config, consumer, self._middleware)
                 await committer.start()
                 await consumer.call(
                     lambda client: client.subscribe(
                         list(self._topics),
                         on_assign=self._failing_on_error(self._on_assign),
-                        on_revoke=self._failing_on_error(self._on_revoke),
-                        on_lost=self._failing_on_error(self._on_lost),
+                        on_revoke=self._failing_on_error(partial(self._on_revoke, lost=False)),
+                        on_lost=self._failing_on_error(partial(self._on_revoke, lost=True)),
                     )
                 )
                 async with anyio.create_task_group() as self._tasks:
@@ -399,27 +396,23 @@ class Runtime:
         assignment = []
         policy_offsets = []
         # With read_committed, this waits for a previous owner's pending transaction to finish, instead of returning the offset it replaces.
-        for position in _committed(consumer, partitions, deadline):
+        for position in read_committed_offsets(consumer, partitions, deadline):
             if position.error is not None:
                 raise KafkaException(position.error)
             topic, partition = position.topic, position.partition
             committed = position.offset if position.offset >= 0 else None
-            watermarks = partial(_watermarks, consumer, TopicPartition(topic, partition), deadline)
-            context = OffsetContext(topic, partition, committed, watermarks=watermarks)
-            offset = _resolve_offset(self._config.offset_policy, context)
+            watermarks = partial(read_watermarks, consumer, TopicPartition(topic, partition), deadline)
+            offsets = PartitionOffsets(topic, partition, committed, watermarks=watermarks)
+            offset = pick_start_offset(self._config.offset_policy, offsets)
             assignment.append(TopicPartition(topic, partition, offset))
             if offset != committed:
                 policy_offsets.append(assignment[-1])
         consumer.incremental_assign(assignment)
         self._run_on_loop(self._start_partitions, assignment, policy_offsets, deadline)
 
-    def _on_revoke(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
+    def _on_revoke(self, consumer: Consumer, partitions: list[TopicPartition], *, lost: bool) -> None:
         if not self._clients_closing and partitions:
-            self._run_on_loop(self._revoke_partitions, partitions, False)
-
-    def _on_lost(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
-        if not self._clients_closing and partitions:
-            self._run_on_loop(self._revoke_partitions, partitions, True)
+            self._run_on_loop(self._revoke_partitions, partitions, lost)
 
     def _run_on_loop[*Ts](self, function: Callable[[*Ts], Coroutine[Any, Any, None]], *args: *Ts) -> None:
         assert self._consumer is not None
@@ -452,19 +445,16 @@ class Runtime:
     async def _revoke_partitions(self, positions: list[TopicPartition], lost: bool) -> None:
         partitions = self._partitions.revoke(positions)
         if lost:
-            for partition in partitions:
-                partition.cancel()
             self._fail(PartitionsLostError(f"lost partitions {_names(positions)}, which another member may own now"))
-            return
-        if self._failure is None:
-            # Commit completed work before the group can reassign the partitions.
-            assert self._committer is not None
-            with _fail_after(self._rebalance_timeout, "partition revocation exceeded rebalance_timeout_ms"):
-                await self._finish(partitions, self._config.revocation_grace_ms / 1000)
-                await self._committer.flush()
-        else:
+        if self._failure is not None:
             for partition in partitions:
                 partition.cancel()
+            return
+        # Commit completed work before the group can reassign the partitions.
+        assert self._committer is not None
+        with _fail_after(self._rebalance_timeout, "partition revocation exceeded rebalance_timeout_ms"):
+            await self._finish(partitions, self._config.revocation_grace_ms / 1000)
+            await self._committer.flush()
         logger.info("Revoked %s", _names(positions))
 
 

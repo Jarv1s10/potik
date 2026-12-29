@@ -12,19 +12,19 @@ import potik
 from potik import (
     Config,
     ConsumerRecord,
-    Producer,
     ProducerRecord,
     Router,
     TopicCheckError,
+    open_producer,
     resume_or_earliest,
 )
-from potik.core import BaseMiddleware, Runtime
+from potik.core import Middleware, Runtime
 from potik.middleware import TopicCheckMiddleware, dead_letter, on
 
 pytestmark = pytest.mark.anyio
 
 
-class Opened(BaseMiddleware):
+class Opened(Middleware):
     def __init__(self, opened: list[bool]) -> None:
         self.opened = opened
 
@@ -103,11 +103,11 @@ async def test_runtime_checks_its_declared_outputs(workload) -> None:
 async def test_producer_checks_its_topics_when_entered(workload) -> None:
     work = workload(1, 0)
     missing = f"{work.group}-typo"
-    producer = Producer(work.bootstrap, middleware=[TopicCheckMiddleware((work.target, missing))])
     with pytest.raises(TopicCheckError) as raised:
-        await producer.__aenter__()
+        async with open_producer(work.bootstrap, middleware=[TopicCheckMiddleware((work.target, missing))]):
+            pass
     assert raised.value.missing == (missing,)
-    async with Producer(work.bootstrap, middleware=[TopicCheckMiddleware((work.target,))]) as checked:
+    async with open_producer(work.bootstrap, middleware=[TopicCheckMiddleware((work.target,))]) as checked:
         await checked.send(ProducerRecord(work.target, None, b"v"))
 
 

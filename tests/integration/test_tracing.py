@@ -7,7 +7,16 @@ import anyio
 import pytest
 
 import potik
-from potik import Config, ConsumerRecord, Context, Producer, ProducerRecord, Router, resume_or_earliest
+from potik import (
+    Config,
+    ConsumerRecord,
+    Context,
+    Producer,
+    ProducerRecord,
+    Router,
+    open_producer_from_config,
+    resume_or_earliest,
+)
 
 pytest.importorskip("opentelemetry.sdk")
 
@@ -18,7 +27,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
 
-from potik.middleware import ExceptionContext, on, retry
+from potik.middleware import HandlerFailure, on, retry
 from potik.middleware.metrics import MetricsMiddleware
 from potik.middleware.tracing import TracingMiddleware
 
@@ -113,9 +122,9 @@ async def test_exceptions_are_recorded_and_handling_is_measured(workload) -> Non
         if int(key) % 4 == 3:
             raise TransientError("never")
 
-    def to_input_partition(context: ExceptionContext[Exception]) -> list[ProducerRecord]:
+    def to_input_partition(failure: HandlerFailure[Exception]) -> list[ProducerRecord]:
         """Dead-letter the record to the input's partition, which the harness checks."""
-        record = context.record
+        record = failure.record
         return [ProducerRecord(work.target, record.key(), b"dead", partition=record.partition())]
 
     runtime = work.typed(
@@ -184,7 +193,7 @@ async def test_a_handlers_sends_continue_its_trace(workload) -> None:
         return [MetricsMiddleware(meter_provider=meter_provider), TracingMiddleware(tracer_provider=tracer_provider)]
 
     config = Config(bootstrap_servers=work.bootstrap, group_id=work.group, offset_policy=resume_or_earliest)
-    async with Producer.from_config(config, middleware=observability()) as producer:
+    async with open_producer_from_config(config, middleware=observability()) as producer:
         await work.run_until_committed(
             potik.build_runtime(config, [router], context=producer, middleware=observability())
         )

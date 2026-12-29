@@ -9,8 +9,8 @@ import anyio.lowlevel
 import pytest
 from confluent_kafka import ConsumerGroupTopicPartitions, KafkaError, KafkaException, Producer, TopicPartition
 
-from potik.core import ConsumerRecord, PermanentError, ProducerRecord, Runtime, committer
-from potik.core.committer import Committer
+from potik.core import ConsumerRecord, PermanentError, ProducerRecord, Runtime, _committer
+from potik.core._committer import Committer
 from potik.middleware import ExceptionMiddleware, on, skip
 
 pytestmark = pytest.mark.anyio
@@ -62,7 +62,7 @@ async def test_a_transaction_that_needs_an_abort_is_repeated(workload, monkeypat
                 raise KafkaException(error)
             self.producer.commit_transaction(*args)
 
-    monkeypatch.setattr(committer, "Producer", FailingOnce)
+    monkeypatch.setattr(_committer, "Producer", FailingOnce)
     await work.run_until_committed(work.runtime())
     work.assert_exactly_once()
 
@@ -93,9 +93,9 @@ async def test_handler_failure_stops_its_partition(workload) -> None:
 
     runtime = work.runtime(handler)
     status = await work.run_until_committed(runtime, [20, 100, 100, 100])
-    assert status.running
+    assert status.is_running
     (stopped,) = [p for p in status.partitions if p.failure is not None]
-    assert (stopped.partition, stopped.paused, type(stopped.failure)) == (0, True, ValueError)
+    assert (stopped.partition, stopped.is_paused, type(stopped.failure)) == (0, True, ValueError)
     assert runtime.status().failure is None
 
     failing = False
@@ -170,7 +170,7 @@ async def test_a_transaction_that_an_output_fails_before_its_commit_names_the_ou
             self.flush(5)  # Until the broker refuses the output.
             super().send_offsets_to_transaction(*args)
 
-    monkeypatch.setattr(committer, "Producer", SlowProducer)
+    monkeypatch.setattr(_committer, "Producer", SlowProducer)
     work = workload(1, 1)
 
     async def oversize(record: ConsumerRecord) -> bytes:
@@ -201,10 +201,10 @@ async def test_a_committed_offset_out_of_the_log_stops_its_partition(workload) -
         status = runtime.status()
         tasks.cancel_scope.cancel()
     (stopped,) = [p for p in status.partitions if p.failure is not None]
-    assert (stopped.partition, stopped.paused) == (0, True)
+    assert (stopped.partition, stopped.is_paused) == (0, True)
     assert isinstance(stopped.failure, KafkaException)
     assert stopped.failure.args[0].code() == KafkaError._AUTO_OFFSET_RESET
-    assert status.running and runtime.liveness() is None
+    assert status.is_running and runtime.liveness() is None
     assert work.committed() == [5, 100]
 
 
@@ -246,7 +246,7 @@ async def test_records_that_finish_before_an_earlier_one_of_their_partition_comm
             await anyio.sleep_forever()
         handled += 1
 
-    runtime = work.runtime(handler, key_concurrency=40, shutdown_grace_ms=0)
+    runtime = work.runtime(handler, max_concurrent_keys=40, shutdown_grace_ms=0)
     async with anyio.create_task_group() as tasks:
         await tasks.start(partial(runtime.run, handle_signals=False))
         with anyio.fail_after(30):
@@ -258,5 +258,5 @@ async def test_records_that_finish_before_an_earlier_one_of_their_partition_comm
     assert work.outputs() == []
 
     blocking = False
-    await work.run_until_committed(work.runtime(handler, key_concurrency=40))
+    await work.run_until_committed(work.runtime(handler, max_concurrent_keys=40))
     work.assert_exactly_once()

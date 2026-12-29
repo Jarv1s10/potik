@@ -31,7 +31,8 @@ Agents are strongly encouraged to propose bold, sweeping changes that improve th
 - Correctness comes first, simplicity second. Change or remove bad assumptions, brittle abstractions, and complicated logic when you find them.
 - The best code is code never written. Keep the amount of code small.
 - Add an abstraction only when it makes the code simpler.
-- Each module's `__all__` lists its public names. Every other module-level name starts with an underscore, even when other potik modules import it. Wholly internal modules, e.g. `core/committer.py`, have an empty `__all__`.
+- A leading underscore marks what only its own scope uses: a module that only its own package imports, e.g. `core/_committer.py`, or a module-level name that only its module uses. A name that other potik modules import has none, public or not.
+- The public API is what the `__init__.py` of `potik`, `potik.core`, and `potik.middleware` export, plus the modules that users import by name, e.g. `potik.serde`. Only those files and modules have an `__all__`.
 
 ## Tooling
 

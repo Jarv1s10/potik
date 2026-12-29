@@ -48,7 +48,7 @@ runtime = Runtime(
     middleware=[
         TopicCheckMiddleware([*handlers, "orders.accepted", *exceptions.output_topics]),
         exceptions,
-        ConcurrencyMiddleware(max_concurrency=20),
+        ConcurrencyMiddleware(max_concurrent_calls=20),
     ],
 )
 anyio.run(runtime.run)

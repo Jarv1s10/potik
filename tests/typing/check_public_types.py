@@ -9,8 +9,8 @@ from typing import Annotated, assert_type
 from pydantic import BaseModel
 
 import potik
-from potik import Config, Delivery, Depends, Producer, ProducerRecord, Router, Runtime, Topic
-from potik.middleware import ExceptionContext, TopicCheckMiddleware, dead_letter, on, skip
+from potik import Config, Delivery, Depends, Producer, ProducerRecord, Router, Runtime, Topic, open_producer
+from potik.middleware import HandlerFailure, TopicCheckMiddleware, dead_letter, on, skip
 from potik.serde import PydanticJson
 from potik.testing import handle_record
 
@@ -130,15 +130,15 @@ Depends(str)
 Depends("connect")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
 
 
-def rule(context: ExceptionContext[Exception]) -> ProducerRecord:
-    return ProducerRecord("dead-letters", None, context.record.value())
+def rule(failure: HandlerFailure[Exception]) -> ProducerRecord:
+    return ProducerRecord("dead-letters", None, failure.record.value())
 
 
 dead_letter("dead-letters")
 dead_letter(accepted)
 dead_letter(rule)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
-Producer("localhost:9092", middleware=[TopicCheckMiddleware((accepted, "raw"))])
-Producer("localhost:9092", middleware=[TopicCheckMiddleware])  # type: ignore[list-item]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+open_producer("localhost:9092", middleware=[TopicCheckMiddleware((accepted, "raw"))])
+open_producer("localhost:9092", middleware=[TopicCheckMiddleware])  # type: ignore[list-item]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
 on(KeyError, skip(), topics=[orders, "raw"])
 config = Config(bootstrap_servers="localhost:9092", group_id="typing")
 assert_type(

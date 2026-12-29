@@ -9,13 +9,12 @@ from types import MappingProxyType
 import anyio
 from confluent_kafka import KafkaError, KafkaException, Message, Producer, TopicPartition
 
-from potik.core.config import Config
-from potik.core.consumer import ConsumerThread
+from potik.core._consumer import ConsumerThread
+from potik.core._outputs import produce
+from potik.core.config import Config, transactional_producer_options
 from potik.core.errors import PotikError
-from potik.core.middleware import BaseMiddleware, _call_once
+from potik.core.middleware import Middleware, call_once
 from potik.core.types import ProducerRecord, Transaction
-
-__all__: list[str] = []
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +39,10 @@ class Committer:
     Each transaction runs through the `commit` stage of `middleware`.
     """
 
-    def __init__(self, config: Config, consumer: ConsumerThread, middleware: Sequence[BaseMiddleware] = ()) -> None:
+    def __init__(self, config: Config, consumer: ConsumerThread, middleware: Sequence[Middleware] = ()) -> None:
         self._middleware = middleware
         self._delivery_error: KafkaError | None = None
-        self._producer = Producer(config._producer_config(self._on_failed_delivery))
+        self._producer = Producer(transactional_producer_options(config, self._on_failed_delivery))
         self._consumer = consumer
         self._timeout = config.transaction_timeout_ms / 1000
         self._interval = config.commit_interval_ms / 1000
@@ -144,7 +143,7 @@ class Committer:
         self._batch_taken = anyio.Event()
         self._batches_taken += 1
         self._next_start = anyio.current_time() + self._interval
-        await _call_once(
+        await call_once(
             self._middleware, "commit", partial(self._commit_transaction, transaction.offsets, offsets), transaction
         )
         self._batches_committed += 1
@@ -181,15 +180,13 @@ class Committer:
         producer.begin_transaction()
         self._in_transaction = True
         try:
-            produce = producer.produce
-            for topic, key, value, headers, partition, timestamp in outputs:
-                # librdkafka reads a 0 timestamp as the current time.
+            for output in outputs:
                 try:
-                    produce(topic, value, key, partition, timestamp=timestamp or 0, headers=headers)
+                    produce(producer, output)
                 except BufferError:
                     # The client queue is full. Deliver the queued outputs first. It returns within message.timeout.ms, which librdkafka keeps at or below transaction.timeout.ms.
                     producer.flush()
-                    produce(topic, value, key, partition, timestamp=timestamp or 0, headers=headers)
+                    produce(producer, output)
             # Without a timeout, it waits for the rest of the transaction timeout. librdkafka 2.16.0 can still wait until a broker is up again, whatever the timeout, if its offset commit loses its connection (DESIGN.md, Bounded transactions).
             producer.send_offsets_to_transaction(offsets, metadata)
         except BaseException:

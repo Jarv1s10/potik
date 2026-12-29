@@ -2,6 +2,28 @@
 
 potik follows [Semantic Versioning](https://semver.org). Before 1.0, a minor version can break the API.
 
+## Unreleased
+
+- `open_producer()` and `open_reply_listener()` open a `Producer` and a `ReplyListener`, which services no longer create themselves. Replace `async with Producer(...)` with `async with open_producer(...)`, `Producer.from_config(config)` with `open_producer_from_config(config)`, and `ReplyListener(...)` with `open_reply_listener(...)`. The arguments stay the same, except that `correlate` is now `read_correlation_id`. Invalid arguments raise when the `async with` block is entered.
+- These public names changed:
+
+| Before | Now |
+| --- | --- |
+| `max_concurrency` of `build_runtime()`, `Router.handler()`, and `ConcurrencyMiddleware` | `max_concurrent_calls` |
+| `key_concurrency` of `Router.handler()` and `Runtime` | `max_concurrent_keys` |
+| `potik.OffsetContext` | `potik.PartitionOffsets` |
+| `potik.core.BaseMiddleware` | `potik.core.Middleware` |
+| `potik.middleware.ExceptionContext` | `potik.middleware.HandlerFailure` |
+| `potik.middleware.Rule`, `Match`, and `Decision` | `ExceptionRule`, `ExceptionMatch`, and `RuleDecision` |
+| `potik.middleware.DeclaresOutputs` | `potik.middleware.DeclaresOutputTopics` |
+| `potik.serde.SerdeContext` | `potik.serde.TopicPart` |
+| `potik.serde.Resolver` and `AsyncSerde.resolver()` | `DecoderLoader` and `AsyncSerde.decoder_loader()` |
+| `MockCluster.wait_records()` | `MockCluster.wait_for_records()` |
+| `RuntimeStatus.running` and `polled_at` | `is_running` and `last_polled_at` |
+| `PartitionStatus.paused` and `handler_started_at` | `is_paused` and `oldest_handler_started_at` |
+
+- A middleware's `lifespan` can hold an `anyio` task group open across its `yield`, e.g. for a background task. Before, closing the producer or ending the run raised `RuntimeError: Attempted to exit a cancel scope that isn't the current tasks's current cancel scope`.
+
 ## 0.5.0 (2026-12-22)
 
 - An output that the producer cannot take, e.g. one with an `int` key or larger than the producer's `message.max.bytes`, raises `InvalidOutputError` from the handler's call, so exception rules handle it, or its partition stops. It failed the transaction before, and so the whole run, again on every restart. A dead letter that its added headers make too large now stops its partition the same way.

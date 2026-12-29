@@ -7,18 +7,6 @@ from typing import Any, Generic, NamedTuple
 from confluent_kafka import Message
 from typing_extensions import TypeVar
 
-__all__ = [
-    "ConsumerRecord",
-    "Delivery",
-    "Headers",
-    "PartitionStatus",
-    "ProducerRecord",
-    "RecordHandler",
-    "RecordSender",
-    "RuntimeStatus",
-    "Transaction",
-]
-
 type ConsumerRecord = Message
 """The native `confluent_kafka.Message`, not a copy. Its fields are methods, e.g. `record.key()` and `record.offset()`."""
 type Headers = list[tuple[str, str | bytes | None]] | dict[str, str | bytes | None]
@@ -71,14 +59,14 @@ class Delivery(NamedTuple):
 
 
 type RecordSender = Callable[[ProducerRecord], Awaitable[Delivery]]
-"""The `call_next` of `BaseMiddleware.send`. It sends one record and returns once the broker acknowledges it."""
+"""The `call_next` of `Middleware.send`. It sends one record and returns once the broker acknowledges it."""
 
 
 @dataclass(frozen=True, slots=True)
 class Transaction:
     """The outputs and offsets of a batch of handled records, which commit atomically.
 
-    Middleware sees it in the `commit` stage (see `BaseMiddleware.commit`).
+    Middleware sees it in the `commit` stage (see `Middleware.commit`).
 
     Attributes:
         offsets: The offset to resume from of each `(topic, partition)`, one past its last handled record. At the end of the partition, it is also past the transaction markers and aborted records that follow the record. It may come without handled records, when a partition ends in such markers, or when the offset policy picked a start offset for a new assignment.
@@ -98,8 +86,8 @@ class PartitionStatus:
         partition: The partition's number.
         buffered_records: The number of fetched records that have not started, including those that wait for an earlier record of their key.
         running_handlers: The number of handler calls that run. It is at most 1, unless the topic runs by key (see `Runtime`).
-        paused: Whether fetching is paused, to limit the buffer or because the partition is stopped.
-        handler_started_at: The `time.monotonic()` time when the oldest running handler call started, or None if no call runs.
+        is_paused: Whether fetching is paused, to limit the buffer or because the partition is stopped.
+        oldest_handler_started_at: The `time.monotonic()` time when the oldest running handler call started, or None if no call runs.
         failure: The exception that stopped the partition (see `Config.stop_failed_partitions`), or None.
     """
 
@@ -107,8 +95,8 @@ class PartitionStatus:
     partition: int
     buffered_records: int
     running_handlers: int
-    paused: bool
-    handler_started_at: float | None
+    is_paused: bool
+    oldest_handler_started_at: float | None
     failure: Exception | None
 
 
@@ -119,15 +107,15 @@ class RuntimeStatus:
     Times are `time.monotonic()` values. `potik.core.health` checks a snapshot for liveness and readiness probes.
 
     Attributes:
-        running: Whether the run has started and is neither stopping nor stopped.
-        polled_at: When the consumer's last poll returned, or when polling started, or None before the run starts. The runtime polls at least every 200ms, except during a rebalance or a shutdown.
+        is_running: Whether the run has started and is neither stopping nor stopped.
+        last_polled_at: When the consumer's last poll returned, or when polling started, or None before the run starts. The runtime polls at least every 200ms, except during a rebalance or a shutdown.
         oldest_uncommitted_at: When the oldest batch that waits for its transaction got its first handled record, or its first offset without one (see `Transaction.offsets`), or None if no batch waits.
         failure: The error that stopped the run, or None. An error of a middleware's lifespan is not recorded here, but `run()` raises it.
         partitions: The assigned partitions.
     """
 
-    running: bool = False
-    polled_at: float | None = None
+    is_running: bool = False
+    last_polled_at: float | None = None
     oldest_uncommitted_at: float | None = None
     failure: Exception | None = None
     partitions: tuple[PartitionStatus, ...] = ()

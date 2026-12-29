@@ -24,7 +24,7 @@ CHAOS_SECONDS = float(os.environ.get("POTIK_CHAOS_SECONDS", "30"))
             id="slow-handlers-with-grace",
         ),
         # Handlers finish out of order within each partition, so instances die with finished records held.
-        pytest.param(6, 12_000, 20, {"key_concurrency": 16, "shutdown_grace_ms": 500}, id="by-key"),
+        pytest.param(6, 12_000, 20, {"max_concurrent_keys": 16, "shutdown_grace_ms": 500}, id="by-key"),
     ],
 )
 def test_rolling_restarts_are_exactly_once(workload, apps, partitions, records, sleep_ms, config) -> None:

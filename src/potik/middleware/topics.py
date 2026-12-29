@@ -12,15 +12,8 @@ from confluent_kafka import KafkaError, KafkaException, TopicCollection
 from confluent_kafka.admin import AdminClient
 
 from potik.core.errors import PotikError
-from potik.core.middleware import BaseMiddleware, ProducerScope, RunScope
-from potik.core.topics import _validate_topics
-
-__all__ = [
-    "DeclaresOutputs",
-    "NamedTopic",
-    "TopicCheckError",
-    "TopicCheckMiddleware",
-]
+from potik.core.middleware import Middleware, ProducerScope, RunScope
+from potik.core.topics import validate_topic_names
 
 # How often the check looks for its task's cancellation while it waits for the broker, in seconds.
 _CANCEL_CHECK = 0.1
@@ -36,14 +29,14 @@ class NamedTopic(Protocol):
         ...
 
 
-def _topic_names(topics: Iterable[NamedTopic | str]) -> tuple[str, ...]:
+def topic_names(topics: Iterable[NamedTopic | str]) -> tuple[str, ...]:
     if isinstance(topics, (str, NamedTopic)):
         raise TypeError(f"pass a collection of topics, e.g. a tuple, not {topics!r}")
-    return _validate_topics(topic if isinstance(topic, str) else topic.name for topic in topics)
+    return validate_topic_names(topic if isinstance(topic, str) else topic.name for topic in topics)
 
 
 @runtime_checkable
-class DeclaresOutputs(Protocol):
+class DeclaresOutputTopics(Protocol):
     """A middleware or exception rule with `output_topics`, the topics that it writes records to.
 
     `dead_letter()` rules declare their dead letter topic this way, for example. `potik.build_runtime()` adds the declared topics of its middleware and exception rules to its topic check. They do not restrict where records go.
@@ -55,9 +48,9 @@ class DeclaresOutputs(Protocol):
         ...
 
 
-def _declared_topics(item: object) -> tuple[str, ...]:
+def declared_output_topics(item: object) -> tuple[str, ...]:
     """Return the valid topic names that `item` declares, or none if it declares nothing."""
-    return _validate_topics(item.output_topics) if isinstance(item, DeclaresOutputs) else ()
+    return validate_topic_names(item.output_topics) if isinstance(item, DeclaresOutputTopics) else ()
 
 
 class TopicCheckError(PotikError):
@@ -79,7 +72,7 @@ class TopicCheckError(PotikError):
         self.unauthorized = unauthorized
 
 
-class TopicCheckMiddleware(BaseMiddleware):
+class TopicCheckMiddleware(Middleware):
     """Checks that topics exist before a run or a `Producer` starts, and fails the start otherwise.
 
     Put it first, so that a missing topic fails the start before other lifespans open resources. `potik.build_runtime()` puts one first, with its handled topics and every output topic that its handlers, routers, middleware, and exception rules declare, unless `check_topics=False`.
@@ -95,7 +88,7 @@ class TopicCheckMiddleware(BaseMiddleware):
     """
 
     def __init__(self, topics: Iterable[NamedTopic | str], *, timeout: float = 10.0) -> None:
-        self._topics = _topic_names(topics)
+        self._topics = topic_names(topics)
         self._timeout = timeout
 
     @asynccontextmanager

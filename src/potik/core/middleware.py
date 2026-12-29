@@ -1,6 +1,5 @@
 """The middleware base class, and how runtimes and producers run middleware."""
 
-import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
@@ -9,8 +8,8 @@ from typing import Any
 
 import anyio
 
-from potik.core.config import _MAX_MESSAGE_BYTES, Config
-from potik.core.outputs import _check_outputs
+from potik.core._outputs import check_outputs
+from potik.core.config import Config
 from potik.core.types import (
     ConsumerRecord,
     Delivery,
@@ -20,12 +19,6 @@ from potik.core.types import (
     RuntimeStatus,
     Transaction,
 )
-
-__all__ = [
-    "BaseMiddleware",
-    "ProducerScope",
-    "RunScope",
-]
 
 type _Stage = Callable[..., Awaitable[Any]]
 
@@ -56,7 +49,7 @@ class ProducerScope:
     client_options: Mapping[str, Any]
 
 
-class BaseMiddleware:
+class Middleware:
     """The base class of middleware, which wraps the stages of a `Runtime` or a `Producer`.
 
     Subclass it and override any of these stages:
@@ -70,6 +63,8 @@ class BaseMiddleware:
 
     An instance serves one run or one `Producer`, once, so its state lasts one run. Using it a second time raises `RuntimeError`. Create the instances where you create the runtime or producer, and pass resources, e.g. a connection pool, to `__init__`.
     """
+
+    _lifespan_entered = False  # Whether an owner entered its lifespan, since its state then belongs to that owner.
 
     def lifespan(self, scope: RunScope | ProducerScope) -> AbstractAsyncContextManager[None]:
         """Return an async context manager that surrounds one run, or the time a `Producer` is open.
@@ -100,37 +95,37 @@ class BaseMiddleware:
         return await call_next(record)
 
 
-def _middleware_tuple(middleware: Iterable[BaseMiddleware]) -> tuple[BaseMiddleware, ...]:
-    """Return `middleware` as a tuple, or raise `TypeError` if an item is not a `BaseMiddleware` instance."""
+def middleware_tuple(middleware: Iterable[Middleware]) -> tuple[Middleware, ...]:
+    """Return `middleware` as a tuple, or raise `TypeError` if an item is not a `Middleware` instance."""
     items = tuple(middleware)
     for item in items:
-        if isinstance(item, type) and issubclass(item, BaseMiddleware):
+        if isinstance(item, type) and issubclass(item, Middleware):
             raise TypeError(f"pass a {item.__name__} instance, e.g. {item.__name__}(), not the class")
-        if not isinstance(item, BaseMiddleware):
-            raise TypeError(f"middleware must be BaseMiddleware instances, got {type(item).__name__}")
+        if not isinstance(item, Middleware):
+            raise TypeError(f"middleware must be Middleware instances, got {type(item).__name__}")
     return items
 
 
-def _chain(middleware: Iterable[BaseMiddleware], stage: str, inner: _Stage) -> _Stage:
+def wrap_in_middleware(middleware: Iterable[Middleware], stage: str, inner: _Stage) -> _Stage:
     """Wrap `inner` in the middleware that override `stage`, outermost first."""
     for item in reversed(tuple(middleware)):
-        if getattr(type(item), stage) is not getattr(BaseMiddleware, stage):
+        if getattr(type(item), stage) is not getattr(Middleware, stage):
             inner = partial(getattr(item, stage), call_next=inner)
     return inner
 
 
-def _checked(handler: RecordHandler, source: str, max_message_bytes: int = _MAX_MESSAGE_BYTES) -> RecordHandler:
+def with_output_check(handler: RecordHandler, source: str, max_message_bytes: int) -> RecordHandler:
     """Check `handler`'s outputs where it returns, so that the middleware around it sees an invalid result as its failure."""
 
     async def handle(record: ConsumerRecord) -> Sequence[ProducerRecord]:
         outputs = await handler(record)
-        _check_outputs(outputs, source, max_message_bytes)
+        check_outputs(outputs, source, max_message_bytes)
         return outputs
 
     return handle
 
 
-async def _call_once(middleware: Iterable[BaseMiddleware], stage: str, inner: _Stage, *args: object) -> None:
+async def call_once(middleware: Iterable[Middleware], stage: str, inner: _Stage, *args: object) -> None:
     """Run `inner` through `stage`'s middleware, which can neither skip, repeat, nor suppress it."""
     called = False
     outcome: list[BaseException | None] = []  # set once inner finishes
@@ -148,7 +143,7 @@ async def _call_once(middleware: Iterable[BaseMiddleware], stage: str, inner: _S
             raise
         outcome.append(None)
 
-    await _chain(middleware, stage, once)(*args)
+    await wrap_in_middleware(middleware, stage, once)(*args)
     if not outcome:
         raise RuntimeError(f"{stage} middleware returned without calling call_next")
     if outcome[0] is not None:
@@ -158,40 +153,35 @@ async def _call_once(middleware: Iterable[BaseMiddleware], stage: str, inner: _S
 @asynccontextmanager
 async def _enter_lifespan[T](manager: AbstractAsyncContextManager[T]) -> AsyncGenerator[T]:
     """Enter `manager`, and exit it shielded from cancellation, ignoring any suppression of the error."""
-    value = await manager.__aenter__()
-    try:
-        yield value
-    except BaseException as exc:
-        with anyio.CancelScope(shield=True):
-            await manager.__aexit__(type(exc), exc, exc.__traceback__)
-        raise
-    with anyio.CancelScope(shield=True):
-        await manager.__aexit__(None, None, None)
+    # The scope surrounds the manager's own cancel scopes, e.g. a task group's, because scopes must exit in reverse order.
+    with anyio.CancelScope() as scope:
+        error = None
+        async with manager as value:
+            try:
+                yield value
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                scope.shield = True
+        if error is not None:
+            raise error  # The manager suppressed it.
 
 
 @asynccontextmanager
-async def _enter_lifespans(
-    middleware: Iterable[BaseMiddleware], scope: RunScope | ProducerScope
-) -> AsyncGenerator[None]:
+async def enter_lifespans(middleware: Iterable[Middleware], scope: RunScope | ProducerScope) -> AsyncGenerator[None]:
     """Enter the middleware's lifespans, outermost first, like `_enter_lifespan`, and exit them in reverse.
 
     Raises:
         RuntimeError: If an instance was already entered, by this owner or another.
     """
     middleware = tuple(middleware)
-    seen = set()
     for item in middleware:
-        if id(item) in _entered or id(item) in seen:
+        if item._lifespan_entered:
             name = type(item).__name__
             raise RuntimeError(f"this {name} was already used by a runtime or producer, so create one for each")
-        seen.add(id(item))
-    for item in middleware:
-        _entered[id(item)] = item
+        object.__setattr__(item, "_lifespan_entered", True)  # Works on a frozen dataclass too.
     async with AsyncExitStack() as stack:
         for item in middleware:
             await stack.enter_async_context(_enter_lifespan(item.lifespan(scope)))
         yield
-
-
-# The instances whose lifespan an owner entered, by identity, since their state then belongs to that owner. An entry goes with its instance, so a new instance at the same address is not mistaken for it.
-_entered: weakref.WeakValueDictionary[int, BaseMiddleware] = weakref.WeakValueDictionary()

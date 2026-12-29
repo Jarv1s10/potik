@@ -4,7 +4,7 @@ An API often sends a request to Kafka and answers its HTTP caller with a service
 
 ## The requester
 
-Open a `ReplyListener` and a `Producer` in the API's lifespan, before it takes requests. For each request, enter `expect()`, send the request with the block's `correlation_id`, and wait for the reply:
+Open both clients in the API's lifespan, before it takes requests, with `open_reply_listener()` and `open_producer()`. For each request, enter `expect()`, send the request with the block's `correlation_id`, and wait for the reply:
 
 ```python
 from contextlib import asynccontextmanager
@@ -14,7 +14,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from potik import ConsumerRecord, Producer, ReplyListener
+from potik import ConsumerRecord, open_producer, open_reply_listener
 
 
 def request_id(reply: ConsumerRecord) -> str | None:
@@ -25,8 +25,10 @@ def request_id(reply: ConsumerRecord) -> str | None:
 @asynccontextmanager
 async def lifespan(api: Starlette):
     async with (
-        Producer(BOOTSTRAP) as producer,
-        ReplyListener("crm.updates.status", bootstrap_servers=BOOTSTRAP, correlate=request_id) as listener,
+        open_producer(BOOTSTRAP) as producer,
+        open_reply_listener(
+            "crm.updates.status", bootstrap_servers=BOOTSTRAP, read_correlation_id=request_id
+        ) as listener,
     ):
         yield {"producer": producer, "listener": listener}
 
@@ -45,7 +47,7 @@ async def update(request: Request) -> JSONResponse:
     return JSONResponse(status.model_dump())
 ```
 
-Enter `expect()` before you send, so that a fast reply can't arrive first. potik sets no convention for the correlation ID. Send it however your responder reads it, such as a header or a field of the value, and pass a `correlate` function that reads it from a reply.
+Enter `expect()` before you send, so that a fast reply can't arrive first. potik sets no convention for the correlation ID. Send it however your responder reads it, such as a header or a field of the value, and pass a `read_correlation_id` function that reads it from a reply.
 
 ## The responder
 

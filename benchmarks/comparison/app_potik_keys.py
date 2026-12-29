@@ -1,6 +1,6 @@
 # /// script
 # requires-python = "==3.12.*"
-# dependencies = ["potik", "confluent-kafka==2.16.0"]
+# dependencies = ["potik", "confluent-kafka==2.16.2"]
 # [tool.uv.sources]
 # potik = { path = "../..", editable = true }
 # ///
@@ -23,7 +23,7 @@ args = parse_args()
 router = Router()
 
 
-@router.handler(args.input, key_concurrency=KEY_CONCURRENCY)
+@router.handler(args.input, max_concurrent_keys=KEY_CONCURRENCY)
 async def handle(record: ConsumerRecord) -> list[ProducerRecord]:
     delay, output = process(record.value())
     await anyio.sleep(delay)
