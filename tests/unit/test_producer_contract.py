@@ -134,6 +134,25 @@ async def test_middleware_lifespans_surround_the_open_producer() -> None:
     assert events == ["enter outer", "enter inner", "exit inner", "exit outer"]
 
 
+async def test_a_middleware_lifespan_may_hold_a_task_group_open() -> None:
+    class Refresher(BaseMiddleware):
+        @asynccontextmanager
+        async def lifespan(self, scope: RunScope | ProducerScope) -> AsyncGenerator[None]:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(anyio.sleep_forever)
+                yield
+                tasks.cancel_scope.cancel()
+
+    async with Producer(UNREACHABLE, options=TIMEOUT, middleware=[Refresher()]):
+        pass
+
+    with anyio.CancelScope() as scope:
+        async with Producer(UNREACHABLE, options=TIMEOUT, middleware=[Refresher()]):
+            scope.cancel()
+            await anyio.sleep_forever()
+    assert scope.cancelled_caught
+
+
 async def test_a_dead_polling_thread_fails_pending_and_later_sends() -> None:
     """A callback that raises stops the polling thread, so no delivery report comes. The exit must not wait for one."""
 
