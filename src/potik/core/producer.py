@@ -3,7 +3,7 @@
 import logging
 import threading
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import partial
 from types import MappingProxyType
 from typing import Any, cast
@@ -76,6 +76,8 @@ class Producer:
             TypeError: If a field of the record has the wrong type.
             ValueError: If the topic's name is invalid, a number is out of range, or UTF-8 cannot encode a header.
         """
+        if self._closed:  # Checked before the middleware, whose lifespans have ended.
+            raise RuntimeError("the producer is closed")
         return await self._send(record)
 
     async def _wait_drained(self) -> None:
@@ -244,10 +246,9 @@ async def open_producer(
             raise KafkaException(producer._unobserved)
 
 
-@asynccontextmanager
-async def open_producer_from_config(
+def open_producer_from_config(
     config: Config, *, middleware: Iterable[Middleware] = (), close_timeout: float = _CLOSE_TIMEOUT
-) -> AsyncGenerator[Producer]:
+) -> AbstractAsyncContextManager[Producer]:
     """Open a `Producer` to a runtime's cluster, with the config's `options` and `producer_options`.
 
     Args:
@@ -255,11 +256,8 @@ async def open_producer_from_config(
         middleware: Middleware instances, as in `open_producer()`.
         close_timeout: How many seconds exiting waits for sends, as in `open_producer()`.
 
-    Yields:
-        The open producer.
+    Returns:
+        An async context manager that yields the open producer.
     """
     options = {**config.options, **config.producer_options}
-    async with open_producer(
-        config.bootstrap_servers, options=options, middleware=middleware, close_timeout=close_timeout
-    ) as producer:
-        yield producer
+    return open_producer(config.bootstrap_servers, options=options, middleware=middleware, close_timeout=close_timeout)

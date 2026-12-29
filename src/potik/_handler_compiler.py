@@ -76,12 +76,8 @@ class _Dependency:
     arguments: "tuple[_Argument, ...]"
 
 
-@dataclass(frozen=True, slots=True)
-class _TheRecord:
-    """The record itself."""
-
-
-type _Source = _Part | _Dependency | Context | _TheRecord
+# None is the record itself.
+type _Source = _Part | _Dependency | Context | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,7 +210,7 @@ def _bind(parameter: inspect.Parameter, graph: _Graph) -> _Argument:
         raise ValueError("it has more than one of Key(), Header(), Context(), and Depends()")
     marker = sources[0] if sources else None
     if marker is None and (tp is ConsumerRecord or tp is Message):
-        return _Argument(name, keyword_only, _TheRecord())
+        return _Argument(name, keyword_only, None)
     if isinstance(marker, Context):
         return _Argument(name, keyword_only, marker)
     if isinstance(marker, Depends):
@@ -319,6 +315,8 @@ async def _resolve_arguments(
         if isinstance(source, _Part):
             if (data := source.read(record)) is None:
                 value = _null(argument, source)
+            elif source.decode is None and source.load_decoder is None:
+                value = data  # Read anew, since a dependency may have changed the record.
             elif (value := values.get(source, _UNRESOLVED)) is _UNRESOLVED:
                 # A decoder loader's failure, e.g. a registry's timeout, propagates as it is, so that `retry()` rules retry it.
                 decode = source.decode if source.load_decoder is None else await source.load_decoder(data)

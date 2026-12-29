@@ -48,10 +48,18 @@ async def test_a_producer_from_a_config_reuses_the_runtimes_client_options() -> 
 
 
 async def test_sends_only_while_open() -> None:
-    async with open_producer(UNREACHABLE, options=TIMEOUT) as producer:
+    sent = []
+
+    class Sent(Middleware):
+        async def send(self, record: ProducerRecord, call_next: RecordSender) -> Delivery:
+            sent.append(record)
+            return await call_next(record)
+
+    async with open_producer(UNREACHABLE, options=TIMEOUT, middleware=[Sent()]) as producer:
         pass
     with pytest.raises(RuntimeError, match="producer is closed"):
         await producer.send(ProducerRecord("orders", b"k", b"v"))
+    assert not sent  # The middleware's lifespan has ended.
 
 
 async def test_an_undelivered_send_raises() -> None:

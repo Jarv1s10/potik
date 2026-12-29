@@ -906,6 +906,22 @@ class CountingRegistry:
         return JSON.encoder(tp, topic_part)
 
 
+async def test_raw_bytes_follow_a_dependency_that_changes_the_record() -> None:
+    router = Router()
+    seen = []
+
+    def redact(value: bytes, record: ConsumerRecord) -> bytes:
+        record.set_value(b"redacted")
+        return value
+
+    @router.handler("raw")
+    async def handle(before: Annotated[bytes, Depends(redact)], after: bytes) -> None:
+        seen.append((before, after))
+
+    await handle_record(runtime_of(router), ProducerRecord("raw", None, b"personal"))
+    assert seen == [(b"personal", b"redacted")]
+
+
 @pytest.mark.parametrize("serde", [CountingJson, CountingRegistry])
 async def test_a_call_decodes_each_part_once_for_all_its_parameters(
     serde: type[CountingJson | CountingRegistry],
