@@ -9,7 +9,7 @@ import anyio.lowlevel
 import pytest
 from confluent_kafka import ConsumerGroupTopicPartitions, KafkaError, KafkaException, Producer, TopicPartition
 
-from potik.core import ConsumerRecord, PermanentError, ProducerRecord, Runtime, committer
+from potik.core import ConsumerRecord, PermanentError, ProducerRecord, Runtime, _committer
 from potik.core._committer import Committer
 from potik.middleware import ExceptionMiddleware, on, skip
 
@@ -62,7 +62,7 @@ async def test_a_transaction_that_needs_an_abort_is_repeated(workload, monkeypat
                 raise KafkaException(error)
             self.producer.commit_transaction(*args)
 
-    monkeypatch.setattr(committer, "Producer", FailingOnce)
+    monkeypatch.setattr(_committer, "Producer", FailingOnce)
     await work.run_until_committed(work.runtime())
     work.assert_exactly_once()
 
@@ -170,7 +170,7 @@ async def test_a_transaction_that_an_output_fails_before_its_commit_names_the_ou
             self.flush(5)  # Until the broker refuses the output.
             super().send_offsets_to_transaction(*args)
 
-    monkeypatch.setattr(committer, "Producer", SlowProducer)
+    monkeypatch.setattr(_committer, "Producer", SlowProducer)
     work = workload(1, 1)
 
     async def oversize(record: ConsumerRecord) -> bytes:

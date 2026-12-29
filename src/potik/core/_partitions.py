@@ -1,20 +1,14 @@
-"""The assigned partitions, their record buffers, the order their records run in, and the flow control that keeps each buffer within its share."""
+"""The assigned partitions, and the flow control that keeps each one's record buffer within its share."""
 
-import math
-import time
-from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import anyio
 from confluent_kafka import KafkaError, KafkaException, Message, TopicPartition
 
-from potik.core.errors import UnexpectedCancellationError
-from potik.core.types import ConsumerRecord, PartitionStatus, ProducerRecord, RecordHandler
-
-if TYPE_CHECKING:
-    from potik.core._committer import Committer
+from potik.core._partition import KeyedPartition, Partition
+from potik.core.types import PartitionStatus
 
 # The longest a fetch blocks for its first record, and the longest the poller waits before a fetch: for a resume while every partition is paused, then for full buffers to drain before pausing their partitions. So the poller fetches at least every 2 * POLL_TIMEOUT. It also bounds how long the poller takes to notice a shutdown, and to resume a paused partition while the others are idle.
 POLL_TIMEOUT = 0.1
@@ -33,321 +27,16 @@ def record_bytes(record: Message) -> int:
     return len(record) + len(record.key() or b"") + _RECORD_OVERHEAD
 
 
-def cancel_requested() -> bool:
-    """Return whether a cancel scope around the current code is cancelled, so a cancellation raised here is potik's own."""
-    return anyio.current_effective_deadline() == -math.inf
-
-
 def _key(position: TopicPartition) -> TopicPartition:
     """Return `position` without its offset. Keys never carry one, because equality and hashing ignore it."""
     return TopicPartition(position.topic, position.partition)
-
-
-@dataclass(slots=True, eq=False)
-class _Pending:
-    """A record of a partition that runs by key, from its dispatch until it goes to the committer."""
-
-    record: ConsumerRecord
-    offset: int
-    size: int
-    outputs: Sequence[ProducerRecord] | None = None  # set once its handler returned
-    scope: anyio.CancelScope | None = None  # set once its handler call started
-
-
-class Partition:
-    """One assignment of a partition: its buffered records, which it handles in offset order, one at a time or by key.
-
-    By default, it handles one record at a time. With `slots`, it runs records by key: one task per key in progress drains that key's records in offset order, and a record of an idle key starts once it gets one of `slots`, which the topic's partitions share. A record that finishes before an earlier record of the partition waits for it, with its outputs, so that the committer gets the records in offset order, and a committed offset never skips an unfinished record.
-
-    `Partitions` sets the two thresholds, in bytes, and decides when to pause and resume. A record counts toward the buffer from its fetch until it goes to the committer, so running and waiting records fill the buffer too. Handing a record over reports when the buffer drains to `pause_above`, because the poller may be waiting to fetch more. While the partition is paused, it also reports when the buffer drains to `resume_at`.
-
-    A handler failure stops the partition at the lowest failed record, through `stop_failed`, at once. It starts no record above it, and cancels the running ones above it. The records below it still run, so that every record before the failed one commits, and then `run()` raises the failure. Without `stop_failed`, the failure fails the run, so it cancels every record at once.
-
-    `finish()` lets the running handlers finish, and `cancel()` cancels them. Either way, the records that have not started are dropped, and they replay from the committed offset. A record whose handler returned goes to the committer even if the cancellation comes after, e.g. while it waits for room in the batch, unless it waits for an earlier record that never finishes.
-    """
-
-    def __init__(
-        self,
-        key: TopicPartition,
-        start: int,
-        on_drained: Callable[[], None],
-        request_resume: Callable[["Partition"], None],
-        slots: anyio.Semaphore | None = None,
-        stop_failed: Callable[["Partition", Exception], None] | None = None,
-    ) -> None:
-        self.key = key
-        self.topic: str = key.topic
-        self.partition: int = key.partition
-        self.records: deque[ConsumerRecord] = deque()
-        self.sizes: deque[int] = deque()  # each buffered record's bytes, sized once when fetched
-        self.buffered_bytes = 0  # of the records that have not gone to the committer yet
-        self.next_offset = start  # the last offset that went to the committer, or the start position
-        self._end = 0  # the last end of the partition that a fetch reached
-        self.queued = 0  # records dispatched to a key in progress, which wait for their turn
-        self.running: dict[int, float] = {}  # offset -> monotonic start of each running handler call, oldest first
-        self.paused = False
-        self.failure: Exception | None = None  # set when stopped after a handler failure or a fetch error
-        # The moving average of handler call durations, in seconds. It starts long, so the poller pauses a new partition instead of waiting for it.
-        self.handler_seconds = 1.0
-        self.pause_above = self.resume_at = 0  # set by Partitions before any record is fetched
-        self.done = anyio.Event()
-        self._finishing = False
-        self._on_drained = on_drained
-        self._request_resume = request_resume
-        self._wakeup = anyio.Event()
-        self._scope = anyio.CancelScope()
-        self._slots = slots
-        self._stop_failed = stop_failed  # None if a failure fails the run
-        self._keys: dict[bytes | None, deque[_Pending]] = {}  # the keys in progress, and their waiting records
-        self._pending: deque[_Pending] = deque()  # dispatched records not yet with the committer, in offset order
-        self._committing = False  # a key's task is handing records to the committer
-        self._failed: tuple[_Pending, Exception] | None = None  # the lowest failed record, and its failure
-        self._dispatching = anyio.CancelScope()
-
-    def reach_end(self, offset: int) -> bool:
-        """Note that a fetch reached the partition's end at `offset`, and return whether to commit `offset` now.
-
-        The end is past the last record's next offset if transaction markers or aborted records follow it. While fetched records have not gone to the committer, the last of them takes the end as its next offset instead.
-        """
-        if self.failure is not None:
-            return False  # The end is past the failed or unreadable record, which must not be skipped.
-        self._end = offset
-        if self.buffered_bytes or offset <= self.next_offset:
-            return False
-        self.next_offset = offset
-        return True
-
-    def _hand_over(self, committer: "Committer", offset: int, size: int, outputs: Sequence[ProducerRecord]) -> None:
-        """Hand the handled record at `offset`, whose earlier records have all been handed over, to the committer."""
-        self.next_offset = offset + 1
-        if self.buffered_bytes == size:  # Nothing fetched is left. After finish(), which drops records, it is 0.
-            self.next_offset = max(self.next_offset, self._end)
-        committer.add((self.topic, self.partition), self.next_offset, outputs)
-        self.release(size)
-
-    def take(self) -> tuple[ConsumerRecord, int]:
-        """Remove and return the next buffered record and its size. It counts toward the buffer until `release()`."""
-        return self.records.popleft(), self.sizes.popleft()
-
-    def release(self, size: int) -> None:
-        """Stop counting a record that went to the committer, and report the threshold the buffer drains to, if any."""
-        if self._finishing:
-            return  # finish() dropped the count with the buffered records.
-        before = self.buffered_bytes
-        self.buffered_bytes = after = before - size
-        if after <= self.pause_above < before:
-            self._on_drained()
-        if after <= self.resume_at < before and self.paused:
-            self._request_resume(self)
-
-    def wake(self) -> None:
-        self._wakeup.set()
-
-    def finish(self) -> None:
-        self._finishing = True
-        self._clear()
-        self._dispatching.cancel()
-        self._wakeup.set()
-
-    def cancel(self) -> None:
-        self._scope.cancel()
-
-    async def run(self, handler: RecordHandler, committer: "Committer") -> None:
-        """Handle buffered records until finished or cancelled, and hand each one's outputs to `committer`.
-
-        Raises:
-            Exception: The failure of the lowest failed record.
-        """
-        try:
-            with self._scope:
-                if self._slots is None:
-                    await self._run_in_order(handler, committer)
-                else:
-                    await self._run_by_key(handler, committer, self._slots)
-        finally:
-            self._clear()
-            self._pending.clear()
-            self.done.set()
-
-    async def _run_in_order(self, handler: RecordHandler, committer: "Committer") -> None:
-        handled = 0
-        while (taken := await self._next()) is not None:
-            record, size = taken
-            outputs = await self._call(handler, record)
-            try:
-                if committer.full:
-                    await committer.wait_space()
-            finally:
-                # Also when cancelled meanwhile. A revoked or draining partition stays assigned until its flush commits the record. After a run failure, the stopped committer commits nothing.
-                self._hand_over(committer, cast(int, record.offset()), size, outputs)
-            if self._scope.cancel_called:
-                return  # The handler swallowed its cancellation. Start no other record.
-            handled += 1
-            if handled % 64 == 0:
-                # Handlers that never suspend must not starve the poller.
-                await anyio.lowlevel.checkpoint()
-
-    async def _run_by_key(self, handler: RecordHandler, committer: "Committer", slots: anyio.Semaphore) -> None:
-        """Dispatch the buffered records in offset order: each to its key's task, or to a new one once it gets a slot."""
-        try:
-            async with anyio.create_task_group() as tasks:
-                with self._dispatching:  # cancelled by finish() and by a failure
-                    while (taken := await self._next()) is not None:
-                        record, size = taken
-                        pending = _Pending(record, cast(int, record.offset()), size)
-                        self._pending.append(pending)
-                        key = record.key()
-                        if (queue := self._keys.get(key)) is not None:
-                            queue.append(pending)
-                            self.queued += 1
-                            continue
-                        self.queued += 1  # It waits for a slot.
-                        try:
-                            await slots.acquire()
-                        finally:
-                            self.queued -= 1
-                        self._keys[key] = deque()
-                        tasks.start_soon(self._run_key, key, pending, handler, committer, slots)
-        finally:
-            if self._failed is not None:
-                # Also when cancelled meanwhile, so that a revocation or shutdown does not hide the failure.
-                raise self._failed[1]
-
-    async def _run_key(
-        self,
-        key: bytes | None,
-        pending: _Pending,
-        handler: RecordHandler,
-        committer: "Committer",
-        slots: anyio.Semaphore,
-    ) -> None:
-        """Handle the records of `key`, from `pending` on, until none waits, and then give up the key's slot.
-
-        While other keys wait for a slot, it gives up its slot after each record and waits for its turn again, so that a key with a backlog, e.g. the only key of a partition, does not starve the topic's other partitions.
-        """
-        queue = self._keys[key]
-        holding = True
-        handled = 0
-        try:
-            while await self._handle(pending, handler, committer):
-                if queue and slots.statistics().tasks_waiting:
-                    holding = False
-                    slots.release()
-                    await slots.acquire()
-                    holding = True
-                elif (handled := handled + 1) % 64 == 0:
-                    await anyio.lowlevel.checkpoint()  # See _run_in_order.
-                if not queue:
-                    return
-                pending = queue.popleft()
-                self.queued -= 1
-        finally:
-            del self._keys[key]
-            self.queued -= len(queue)  # After a failure or finish(), which leave them unstarted.
-            if holding:
-                slots.release()
-
-    async def _handle(self, pending: _Pending, handler: RecordHandler, committer: "Committer") -> bool:
-        """Handle one record of a key, unless it may not start, and return whether it was handled."""
-        # Checked here, right before the call, because a failure or finish() may come while a record waits for a slot or for its task's first step.
-        if self._finishing or self._scope.cancel_called:
-            return False
-        if self._failed is not None and (self._stop_failed is None or pending.offset > self._failed[0].offset):
-            return False
-        with anyio.CancelScope() as scope:
-            pending.scope = scope
-            try:
-                outputs = await self._call(handler, pending.record)
-            except Exception as error:  # noqa: BLE001 -- run() raises the lowest failure once the others stop
-                self._fail(pending, error)
-                return False
-        if scope.cancel_called:
-            return False  # Above a failed record, so it never commits.
-        pending.outputs = outputs
-        await self._commit_handled(committer)
-        return True
-
-    async def _commit_handled(self, committer: "Committer") -> None:
-        """Hand the handled records at the head of the pending ones to the committer, in offset order.
-
-        One task at a time hands them over, and it also hands over those that other tasks finish meanwhile.
-        """
-        if self._committing:
-            return
-        self._committing = True
-        pending = self._pending
-        try:
-            while pending and pending[0].outputs is not None:
-                if committer.full:
-                    await committer.wait_space()
-                self._commit_head(committer)
-        finally:
-            # Also when cancelled meanwhile (see _run_in_order).
-            while pending and pending[0].outputs is not None:
-                self._commit_head(committer)
-            self._committing = False
-
-    def _commit_head(self, committer: "Committer") -> None:
-        pending = self._pending.popleft()
-        self._hand_over(committer, pending.offset, pending.size, cast(Sequence[ProducerRecord], pending.outputs))
-
-    def _fail(self, pending: _Pending, error: Exception) -> None:
-        """Stop the partition at `pending`, unless a lower record failed: dispatch nothing, and cancel the records above it.
-
-        If the failure fails the run, it cancels the records below it too, and keeps the first failure, because later ones may answer the cancellation.
-        """
-        if self._failed is not None and (self._stop_failed is None or self._failed[0].offset < pending.offset):
-            return
-        self._failed = (pending, error)
-        self._dispatching.cancel()
-        below = -1 if self._stop_failed is None else pending.offset
-        for other in self._pending:
-            if other.offset > below and other.scope is not None:
-                other.scope.cancel()
-        if self._stop_failed is not None:
-            self._stop_failed(self, error)  # Pause it now, since the records below it may run for long.
-
-    async def _call(self, handler: RecordHandler, record: ConsumerRecord) -> Sequence[ProducerRecord]:
-        offset = cast(int, record.offset())
-        self.running[offset] = started = time.monotonic()
-        try:
-            outputs = await handler(record)
-        except anyio.get_cancelled_exc_class() as exc:
-            if cancel_requested():
-                raise
-            # Raised as it is, it would end this partition's task without a failure.
-            raise UnexpectedCancellationError(
-                "the handler call raised a cancellation that potik did not request"
-            ) from exc
-        finally:
-            del self.running[offset]
-        self.handler_seconds += (time.monotonic() - started - self.handler_seconds) / 8
-        return outputs
-
-    def _clear(self) -> None:
-        """Drop the records that have not started."""
-        self.records.clear()
-        self.sizes.clear()
-        for queue in self._keys.values():
-            self.queued -= len(queue)
-            queue.clear()
-        self.buffered_bytes = 0
-
-    async def _next(self) -> tuple[ConsumerRecord, int] | None:
-        """Wait for the next record and its size, or return None once finishing."""
-        while not self._finishing:
-            if self.records:
-                return self.take()
-            self._wakeup = anyio.Event()
-            await self._wakeup.wait()
-        return None
 
 
 def _status(partition: Partition, running: dict[int, float]) -> PartitionStatus:
     return PartitionStatus(
         topic=partition.topic,
         partition=partition.partition,
-        buffered_records=len(partition.records) + partition.queued,
+        buffered_records=partition.unstarted,
         running_handlers=len(running),
         is_paused=partition.paused,
         oldest_handler_started_at=next(iter(running.values()), None),
@@ -435,14 +124,13 @@ class Partitions:
             key = _key(position)
             if key in self._partitions:
                 raise RuntimeError(f"partition {key.topic}[{key.partition}] is already assigned")
-            partition = Partition(
-                key,
-                position.offset,
-                self._on_drained,
-                self._request_resume,
-                self._slots.get(key.topic),
-                self.stop_failed if self._stop_failed_partitions else None,
-            )
+            if (slots := self._slots.get(key.topic)) is None:
+                partition = Partition(key, position.offset, self._on_drained, self._request_resume)
+            else:
+                stop_failed = self.stop_failed if self._stop_failed_partitions else None
+                partition = KeyedPartition(
+                    key, position.offset, self._on_drained, self._request_resume, slots, stop_failed
+                )
             if key in self._revoked_this_fetch:
                 partition.paused = True
                 pause.append(key)
@@ -518,25 +206,8 @@ class Partitions:
         fetched_bytes = fetched = 0
         for record in records:
             if (error := record.error()) is not None:
-                if error.code() == KafkaError._PARTITION_EOF:
-                    key = TopicPartition(cast(str, record.topic()), cast(int, record.partition()))
-                    partition = None if key in self._revoked_this_fetch else partitions.get(key)
-                    if partition is not None and partition.reach_end(cast(int, record.offset())):
-                        ended.append(partition)
-                    continue
-                failure = KafkaException(error)
-                if (error_topic := record.topic()) is None or (error_partition := record.partition()) is None:
-                    raise failure
-                failure.add_note(f"fetching {error_topic}[{error_partition}]")
-                key = TopicPartition(error_topic, error_partition)
-                if key in self._revoked_this_fetch:
-                    continue  # An error of the partition's revoked assignment.
-                if (partition := partitions.get(key)) is None or not self._stop_failed_partitions:
-                    raise failure
-                if partition.failure is None:
-                    self.stop_failed(partition, failure)
-                    stopped.append(partition)
-                topic, partition_id, buffered = error_topic, error_partition, None  # Drop its later records.
+                self._take_error(record, error, stopped, ended)
+                partition_id = -1  # The error may have stopped the partition, so look it up again.
                 continue
             # Records without an error always have both.
             record_topic, record_partition = cast(str, record.topic()), cast(int, record.partition())
@@ -567,6 +238,26 @@ class Partitions:
             if partition.buffered_bytes > partition.pause_above:
                 self._full.append(partition)
         return stopped, ended
+
+    def _take_error(self, record: Message, error: KafkaError, stopped: list[Partition], ended: list[Partition]) -> None:
+        """Note the end of a partition, or stop the partition that `error` names, and add it to `ended` or `stopped`."""
+        failure = KafkaException(error)
+        if (topic := record.topic()) is None or (partition_id := record.partition()) is None:
+            raise failure
+        key = TopicPartition(topic, partition_id)
+        if key in self._revoked_this_fetch:
+            return  # Of the partition's revoked assignment.
+        partition = self._partitions.get(key)
+        if error.code() == KafkaError._PARTITION_EOF:
+            if partition is not None and partition.reach_end(cast(int, record.offset())):
+                ended.append(partition)
+            return
+        failure.add_note(f"fetching {topic}[{partition_id}]")
+        if partition is None or not self._stop_failed_partitions:
+            raise failure
+        if partition.failure is None:
+            self.stop_failed(partition, failure)
+            stopped.append(partition)
 
     async def _relieve(self, deadline: float) -> list[TopicPartition]:
         """Return the partitions to pause, whose buffers stay above their pause threshold.

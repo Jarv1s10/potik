@@ -19,7 +19,8 @@ from potik.core import (
     open_producer,
 )
 from potik.core._consumer import ConsumerThread
-from potik.core._partitions import Partition, Partitions
+from potik.core._partition import Partition
+from potik.core._partitions import Partitions
 from potik.testing import MockCluster
 
 pytestmark = pytest.mark.anyio

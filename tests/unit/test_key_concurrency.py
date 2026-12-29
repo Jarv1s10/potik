@@ -9,7 +9,8 @@ from confluent_kafka import Message, TopicPartition
 
 from potik import Config, Router, build_runtime
 from potik.core import ConsumerRecord, ProducerRecord, Runtime
-from potik.core._partitions import Partition, Partitions
+from potik.core._partition import KeyedPartition, Partition
+from potik.core._partitions import Partitions
 
 pytestmark = pytest.mark.anyio
 
@@ -248,8 +249,8 @@ async def test_build_runtime_runs_by_key_the_topics_of_handlers_with_key_concurr
 
     runtime = build_runtime(Config(bootstrap_servers="localhost:1", group_id="g"), [router], check_topics=False)
     zero, one = runtime._partitions.assign([TopicPartition("t", 0), TopicPartition("u", 0)]).partitions
-    assert zero._slots is not None
-    assert one._slots is None
+    assert isinstance(zero, KeyedPartition)
+    assert not isinstance(one, KeyedPartition)
 
 
 class FullCommitter(FakeCommitter):

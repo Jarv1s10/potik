@@ -16,7 +16,8 @@ from confluent_kafka import Consumer, KafkaException, Message, TopicPartition
 from potik.core import health
 from potik.core._committer import Committer
 from potik.core._consumer import ConsumerThread, read_committed_offsets, read_watermarks
-from potik.core._partitions import Fetch, Partition, Partitions, cancel_requested
+from potik.core._partition import Partition, cancel_requested
+from potik.core._partitions import Fetch, Partitions
 from potik.core.config import Config, consumer_options, max_message_bytes
 from potik.core.errors import PartitionsLostError, UnexpectedCancellationError
 from potik.core.middleware import (
@@ -235,8 +236,8 @@ class Runtime:
                     lambda client: client.subscribe(
                         list(self._topics),
                         on_assign=self._failing_on_error(self._on_assign),
-                        on_revoke=self._failing_on_error(self._on_revoke),
-                        on_lost=self._failing_on_error(self._on_lost),
+                        on_revoke=self._failing_on_error(partial(self._on_revoke, lost=False)),
+                        on_lost=self._failing_on_error(partial(self._on_revoke, lost=True)),
                     )
                 )
                 async with anyio.create_task_group() as self._tasks:
@@ -409,13 +410,9 @@ class Runtime:
         consumer.incremental_assign(assignment)
         self._run_on_loop(self._start_partitions, assignment, policy_offsets, deadline)
 
-    def _on_revoke(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
+    def _on_revoke(self, consumer: Consumer, partitions: list[TopicPartition], *, lost: bool) -> None:
         if not self._clients_closing and partitions:
-            self._run_on_loop(self._revoke_partitions, partitions, False)
-
-    def _on_lost(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
-        if not self._clients_closing and partitions:
-            self._run_on_loop(self._revoke_partitions, partitions, True)
+            self._run_on_loop(self._revoke_partitions, partitions, lost)
 
     def _run_on_loop[*Ts](self, function: Callable[[*Ts], Coroutine[Any, Any, None]], *args: *Ts) -> None:
         assert self._consumer is not None
@@ -448,19 +445,16 @@ class Runtime:
     async def _revoke_partitions(self, positions: list[TopicPartition], lost: bool) -> None:
         partitions = self._partitions.revoke(positions)
         if lost:
-            for partition in partitions:
-                partition.cancel()
             self._fail(PartitionsLostError(f"lost partitions {_names(positions)}, which another member may own now"))
-            return
-        if self._failure is None:
-            # Commit completed work before the group can reassign the partitions.
-            assert self._committer is not None
-            with _fail_after(self._rebalance_timeout, "partition revocation exceeded rebalance_timeout_ms"):
-                await self._finish(partitions, self._config.revocation_grace_ms / 1000)
-                await self._committer.flush()
-        else:
+        if self._failure is not None:
             for partition in partitions:
                 partition.cancel()
+            return
+        # Commit completed work before the group can reassign the partitions.
+        assert self._committer is not None
+        with _fail_after(self._rebalance_timeout, "partition revocation exceeded rebalance_timeout_ms"):
+            await self._finish(partitions, self._config.revocation_grace_ms / 1000)
+            await self._committer.flush()
         logger.info("Revoked %s", _names(positions))
 
 

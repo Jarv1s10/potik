@@ -8,7 +8,8 @@ import pytest
 from confluent_kafka import OFFSET_INVALID, KafkaError, KafkaException, Message, TopicPartition
 
 from potik.core import ConsumerRecord, ProducerRecord
-from potik.core._partitions import POLL_TIMEOUT, Fetch, Partition, Partitions, record_bytes
+from potik.core._partition import Partition
+from potik.core._partitions import POLL_TIMEOUT, Fetch, Partitions, record_bytes
 
 pytestmark = pytest.mark.anyio
 
