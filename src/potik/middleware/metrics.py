@@ -37,7 +37,7 @@ from potik.core.types import (
     RuntimeStatus,
     Transaction,
 )
-from potik.middleware.semconv import _KAFKA, _SEND, _SETTLE, _Attributes, _destination, _error_type
+from potik.middleware._semconv import KAFKA, SEND, SETTLE, Attributes, destination_topic, error_type
 
 __all__ = [
     "MetricsMiddleware",
@@ -49,9 +49,9 @@ _BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.
 # The semantic conventions define no metric for it (ADR 0013).
 _STOPPED_PARTITIONS = "potik.partition.stopped"
 
-# Each metric has the attributes that its conventions list. Only operation durations, with `_SEND` and `_SETTLE`, have `messaging.operation.type`.
-_PROCESS: _Attributes = {**_KAFKA, MESSAGING_OPERATION_NAME: "process"}
-_SENT: _Attributes = {**_KAFKA, MESSAGING_OPERATION_NAME: "send"}
+# Each metric has the attributes that its conventions list. Only operation durations, with `SEND` and `SETTLE`, have `messaging.operation.type`.
+_PROCESS: Attributes = {**KAFKA, MESSAGING_OPERATION_NAME: "process"}
+_SENT: Attributes = {**KAFKA, MESSAGING_OPERATION_NAME: "send"}
 
 
 class MetricsMiddleware(Middleware):
@@ -90,7 +90,7 @@ class MetricsMiddleware(Middleware):
                 f"optional_attributes must be among {sorted(self.DEFAULT_OPTIONAL_ATTRIBUTES)}, got {sorted(unknown)}"
             )
         self._partition = MESSAGING_DESTINATION_PARTITION_ID in optional_attributes
-        self._group: _Attributes = {}  # the run's consumer group, set by the lifespan
+        self._group: Attributes = {}  # the run's consumer group, set by the lifespan
         self._meter_provider = meter_provider
         self._status: Callable[[], RuntimeStatus] = RuntimeStatus  # the run's, set by the lifespan
         meter = metrics.get_meter("potik", meter_provider=meter_provider)
@@ -148,43 +148,43 @@ class MetricsMiddleware(Middleware):
         try:
             outputs = await call_next(record)
         except Exception as exc:
-            self._process.record(time.perf_counter() - start, {**attributes, ERROR_TYPE: _error_type(exc)})
+            self._process.record(time.perf_counter() - start, {**attributes, ERROR_TYPE: error_type(exc)})
             raise
         self._process.record(time.perf_counter() - start, attributes)
         return outputs
 
     async def commit(self, transaction: Transaction, call_next: Callable[[Transaction], Awaitable[None]]) -> None:
         outputs = transaction.outputs
-        operation = {**(_SEND if outputs else _SETTLE), **self._group}
-        if (topic := _destination(transaction)) is not None:
+        operation = {**(SEND if outputs else SETTLE), **self._group}
+        if (topic := destination_topic(transaction)) is not None:
             operation[MESSAGING_DESTINATION_NAME] = topic
         start = time.perf_counter()
         try:
             await call_next(transaction)
         except Exception as exc:
-            self._committed(transaction, start, operation, {ERROR_TYPE: _error_type(exc)})
+            self._committed(transaction, start, operation, {ERROR_TYPE: error_type(exc)})
             raise
         self._committed(transaction, start, operation, {})
 
     async def send(self, record: ProducerRecord, call_next: RecordSender) -> Delivery:
-        destination: _Attributes = {MESSAGING_DESTINATION_NAME: record.topic}
+        destination: Attributes = {MESSAGING_DESTINATION_NAME: record.topic}
         start = time.perf_counter()
         try:
             delivery = await call_next(record)
         except Exception as exc:
-            self._sent_record(start, destination, {ERROR_TYPE: _error_type(exc)})
+            self._sent_record(start, destination, {ERROR_TYPE: error_type(exc)})
             raise
         self._sent_record(start, destination, self._partition_of(delivery.partition))
         return delivery
 
-    def _partition_of(self, partition: int) -> _Attributes:
+    def _partition_of(self, partition: int) -> Attributes:
         return {MESSAGING_DESTINATION_PARTITION_ID: str(partition)} if self._partition else {}
 
-    def _sent_record(self, start: float, destination: _Attributes, outcome: _Attributes) -> None:
-        self._operation.record(time.perf_counter() - start, {**_SEND, **destination, **outcome})
+    def _sent_record(self, start: float, destination: Attributes, outcome: Attributes) -> None:
+        self._operation.record(time.perf_counter() - start, {**SEND, **destination, **outcome})
         self._sent.add(1, {**_SENT, **destination, **outcome})
 
-    def _committed(self, transaction: Transaction, start: float, operation: _Attributes, error: _Attributes) -> None:
+    def _committed(self, transaction: Transaction, start: float, operation: Attributes, error: Attributes) -> None:
         self._operation.record(time.perf_counter() - start, {**operation, **error})
         for topic, count in Counter(output.topic for output in transaction.outputs).items():
             self._sent.add(count, {**_SENT, MESSAGING_DESTINATION_NAME: topic, **error})
@@ -204,7 +204,7 @@ def _observe_stopped(meter_provider: MeterProvider | None, options: CallbackOpti
             continue
         for partition in middleware._status().partitions:
             attributes = {
-                **_KAFKA,
+                **KAFKA,
                 **middleware._group,
                 MESSAGING_DESTINATION_NAME: partition.topic,
                 **middleware._partition_of(partition.partition),

@@ -13,14 +13,7 @@ from confluent_kafka.admin import AdminClient
 
 from potik.core.errors import PotikError
 from potik.core.middleware import Middleware, ProducerScope, RunScope
-from potik.core.topics import _validate_topics
-
-__all__ = [
-    "DeclaresOutputTopics",
-    "NamedTopic",
-    "TopicCheckError",
-    "TopicCheckMiddleware",
-]
+from potik.core.topics import validate_topic_names
 
 # How often the check looks for its task's cancellation while it waits for the broker, in seconds.
 _CANCEL_CHECK = 0.1
@@ -36,10 +29,10 @@ class NamedTopic(Protocol):
         ...
 
 
-def _topic_names(topics: Iterable[NamedTopic | str]) -> tuple[str, ...]:
+def topic_names(topics: Iterable[NamedTopic | str]) -> tuple[str, ...]:
     if isinstance(topics, (str, NamedTopic)):
         raise TypeError(f"pass a collection of topics, e.g. a tuple, not {topics!r}")
-    return _validate_topics(topic if isinstance(topic, str) else topic.name for topic in topics)
+    return validate_topic_names(topic if isinstance(topic, str) else topic.name for topic in topics)
 
 
 @runtime_checkable
@@ -55,9 +48,9 @@ class DeclaresOutputTopics(Protocol):
         ...
 
 
-def _declared_topics(item: object) -> tuple[str, ...]:
+def declared_output_topics(item: object) -> tuple[str, ...]:
     """Return the valid topic names that `item` declares, or none if it declares nothing."""
-    return _validate_topics(item.output_topics) if isinstance(item, DeclaresOutputTopics) else ()
+    return validate_topic_names(item.output_topics) if isinstance(item, DeclaresOutputTopics) else ()
 
 
 class TopicCheckError(PotikError):
@@ -95,7 +88,7 @@ class TopicCheckMiddleware(Middleware):
     """
 
     def __init__(self, topics: Iterable[NamedTopic | str], *, timeout: float = 10.0) -> None:
-        self._topics = _topic_names(topics)
+        self._topics = topic_names(topics)
         self._timeout = timeout
 
     @asynccontextmanager

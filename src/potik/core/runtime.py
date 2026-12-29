@@ -14,26 +14,22 @@ from anyio.abc import TaskGroup, TaskStatus
 from confluent_kafka import Consumer, KafkaException, Message, TopicPartition
 
 from potik.core import health
-from potik.core.committer import Committer
-from potik.core.config import Config
-from potik.core.consumer import ConsumerThread, _committed, _watermarks
+from potik.core._committer import Committer
+from potik.core._consumer import ConsumerThread, read_committed_offsets, read_watermarks
+from potik.core._partitions import Fetch, Partition, Partitions, cancel_requested
+from potik.core.config import Config, consumer_options, max_message_bytes
 from potik.core.errors import PartitionsLostError, UnexpectedCancellationError
 from potik.core.middleware import (
     Middleware,
     RunScope,
-    _chain,
-    _checked,
-    _enter_lifespans,
-    _middleware_tuple,
+    enter_lifespans,
+    middleware_tuple,
+    with_output_check,
+    wrap_in_middleware,
 )
-from potik.core.offsets import PartitionOffsets, _resolve_offset
-from potik.core.partitions import Fetch, Partition, Partitions, _cancel_requested
-from potik.core.topics import _validate_topics
+from potik.core.offsets import PartitionOffsets, pick_start_offset
+from potik.core.topics import validate_topic_names
 from potik.core.types import RecordHandler, RuntimeStatus
-
-__all__ = [
-    "Runtime",
-]
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +70,7 @@ class Runtime:
         max_concurrent_keys: Mapping[str, int] | None = None,
     ) -> None:
         self._config = config
-        self._topics = tuple(dict.fromkeys(_validate_topics(topics)))
+        self._topics = tuple(dict.fromkeys(validate_topic_names(topics)))
         if not self._topics:
             raise ValueError("a runtime needs at least one topic")
         max_concurrent_keys = dict(max_concurrent_keys or {})
@@ -83,12 +79,12 @@ class Runtime:
                 raise ValueError(f"max_concurrent_keys names topic {topic!r}, which is not among the runtime's topics")
             if type(limit) is not int or limit < 1:
                 raise ValueError(f"max_concurrent_keys of topic {topic!r} must be a positive integer, got {limit!r}")
-        self._middleware = _middleware_tuple(middleware)
-        max_message_bytes = config._max_message_bytes()
-        checked = _checked(handler, "the handler", max_message_bytes)
-        chain = cast(RecordHandler, _chain(self._middleware, "handle", checked))
+        self._middleware = middleware_tuple(middleware)
+        max_bytes = max_message_bytes(config)
+        checked = with_output_check(handler, "the handler", max_bytes)
+        chain = cast(RecordHandler, wrap_in_middleware(self._middleware, "handle", checked))
         # Middleware may replace the handler's outputs, so check them again.
-        self._handler = chain if chain is checked else _checked(chain, "handle middleware", max_message_bytes)
+        self._handler = chain if chain is checked else with_output_check(chain, "handle middleware", max_bytes)
         self._started = False
         self._rebalance_timeout = config.rebalance_timeout_ms / 1000
         self._consumer: ConsumerThread | None = None
@@ -176,7 +172,7 @@ class Runtime:
     async def _run(self, task_status: TaskStatus[None]) -> None:
         # Set here, after the signal receiver is installed, so a run that fails to install one can run again without it.
         self._started = True
-        async with _enter_lifespans(
+        async with enter_lifespans(
             self._middleware,
             RunScope(
                 config=self._config,
@@ -216,7 +212,7 @@ class Runtime:
             try:
                 await function()
             except anyio.get_cancelled_exc_class() as exc:
-                if _cancel_requested():
+                if cancel_requested():
                     raise
                 # Raised as it is, it would cancel the run's other tasks without failing the run.
                 error = UnexpectedCancellationError("a run's task raised a cancellation that potik did not request")
@@ -232,7 +228,7 @@ class Runtime:
         # External cancellation only requests a stop. Interrupting a Kafka call or the graceful drain halfway is unsafe.
         with anyio.CancelScope(shield=True):
             try:
-                self._consumer = consumer = ConsumerThread(self._config._consumer_config())
+                self._consumer = consumer = ConsumerThread(consumer_options(self._config))
                 self._committer = committer = Committer(self._config, consumer, self._middleware)
                 await committer.start()
                 await consumer.call(
@@ -399,14 +395,14 @@ class Runtime:
         assignment = []
         policy_offsets = []
         # With read_committed, this waits for a previous owner's pending transaction to finish, instead of returning the offset it replaces.
-        for position in _committed(consumer, partitions, deadline):
+        for position in read_committed_offsets(consumer, partitions, deadline):
             if position.error is not None:
                 raise KafkaException(position.error)
             topic, partition = position.topic, position.partition
             committed = position.offset if position.offset >= 0 else None
-            watermarks = partial(_watermarks, consumer, TopicPartition(topic, partition), deadline)
+            watermarks = partial(read_watermarks, consumer, TopicPartition(topic, partition), deadline)
             offsets = PartitionOffsets(topic, partition, committed, watermarks=watermarks)
-            offset = _resolve_offset(self._config.offset_policy, offsets)
+            offset = pick_start_offset(self._config.offset_policy, offsets)
             assignment.append(TopicPartition(topic, partition, offset))
             if offset != committed:
                 policy_offsets.append(assignment[-1])

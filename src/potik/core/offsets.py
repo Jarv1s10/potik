@@ -4,14 +4,6 @@ from collections.abc import Callable
 
 from potik.core.errors import InvalidOffsetError
 
-__all__ = [
-    "OffsetPolicy",
-    "PartitionOffsets",
-    "resume_or_earliest",
-    "resume_or_fail",
-    "resume_or_latest",
-]
-
 
 class PartitionOffsets:
     """The offsets of a newly assigned partition, which an offset policy picks its start from: the committed one, and its log's bounds.
@@ -80,7 +72,7 @@ def resume_or_fail(offsets: PartitionOffsets) -> int:
     return offsets.committed
 
 
-def _resolve_offset(policy: OffsetPolicy, offsets: PartitionOffsets) -> int:
+def pick_start_offset(policy: OffsetPolicy, offsets: PartitionOffsets) -> int:
     offset = policy(offsets)
     if type(offset) is not int:
         raise InvalidOffsetError(

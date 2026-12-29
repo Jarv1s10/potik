@@ -8,7 +8,7 @@ import pytest
 from confluent_kafka import OFFSET_INVALID, KafkaError, KafkaException, Message, TopicPartition
 
 from potik.core import ConsumerRecord, ProducerRecord
-from potik.core.partitions import POLL_TIMEOUT, Fetch, Partition, Partitions, _record_bytes
+from potik.core._partitions import POLL_TIMEOUT, Fetch, Partition, Partitions, record_bytes
 
 pytestmark = pytest.mark.anyio
 
@@ -18,7 +18,7 @@ def tp(partition: int, offset: int = OFFSET_INVALID) -> TopicPartition:
 
 
 VALUE = b"x" * 1000
-RECORD = _record_bytes(Message(value=VALUE))
+RECORD = record_bytes(Message(value=VALUE))
 # A share of 40 records for one partition: a fetch of 20, pause above 20, resume at 10.
 BUDGET = 40 * RECORD
 
@@ -64,7 +64,7 @@ async def test_a_buffer_is_measured_in_bytes_and_a_fetch_takes_records_of_the_pr
     partitions = Partitions(max_buffered_bytes=BUDGET)
     partitions.assign([tp(0)])
     await promptly_fetch(partitions)
-    large = b"x" * (2 * RECORD - _record_bytes(Message()))  # A record of two test records' bytes.
+    large = b"x" * (2 * RECORD - record_bytes(Message()))  # A record of two test records' bytes.
     partitions.buffer(records(0, 11, large))  # 22 records' bytes, above the pause threshold of 20.
     assert partitions.fetch_size == 10
     assert (await promptly_fetch(partitions)).pause == [tp(0)]

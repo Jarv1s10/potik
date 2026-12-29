@@ -8,7 +8,7 @@ import pytest
 from confluent_kafka import Message
 
 from potik import ConsumerRecord, InvalidOutputError, ProducerRecord
-from potik.core.middleware import _chain, _checked
+from potik.core.middleware import with_output_check, wrap_in_middleware
 from potik.middleware import (
     ExceptionMiddleware,
     ExponentialBackoff,
@@ -55,7 +55,9 @@ async def test_fail_stops_the_rules_before_a_rule_for_every_exception() -> None:
         return ProducerRecord("accepted")  # ty: ignore[invalid-return-type]
 
     rules = (on(InvalidOutputError, reraise()), on(Exception, dead_letter("dead")))
-    handle = _chain([ExceptionMiddleware(*rules)], "handle", _checked(handler, "the handler"))
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(*rules)], "handle", with_output_check(handler, "the handler", 1_000_000)
+    )
     with pytest.raises(InvalidOutputError, match="the handler returned a ProducerRecord, not a list or tuple"):
         await handle(Message(topic="orders", partition=0, offset=0))
 
@@ -104,7 +106,11 @@ async def test_rules_see_the_single_exception_of_a_task_group() -> None:
         seen.append(failure.exception)
         return RetryAfter(0)
 
-    handle = _chain([ExceptionMiddleware(on(TimeoutError, retry_timeouts))], "handle", _checked(handler, "the handler"))
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(on(TimeoutError, retry_timeouts))],
+        "handle",
+        with_output_check(handler, "the handler", 1_000_000),
+    )
     with pytest.raises(ExceptionGroup) as caught:
         await handle(Message(topic="orders", partition=0, offset=0))
     assert [type(exc) for exc in seen] == [TimeoutError]
@@ -115,7 +121,11 @@ async def test_rules_see_the_single_exception_of_a_task_group() -> None:
     async def failing(record: ConsumerRecord) -> Sequence[ProducerRecord]:
         raise several
 
-    handle = _chain([ExceptionMiddleware(on(TimeoutError, retry_timeouts))], "handle", _checked(failing, "the handler"))
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(on(TimeoutError, retry_timeouts))],
+        "handle",
+        with_output_check(failing, "the handler", 1_000_000),
+    )
     with pytest.raises(ExceptionGroup) as caught:
         await handle(Message(topic="orders", partition=0, offset=0))
     assert caught.value is several
@@ -127,8 +137,10 @@ async def test_a_nan_delay_passes_the_exception_on_instead_of_waiting_forever(ca
     async def handler(record: ConsumerRecord) -> Sequence[ProducerRecord]:
         raise TimeoutError("slow")
 
-    handle = _chain(
-        [ExceptionMiddleware(lambda failure: RetryAfter(math.nan))], "handle", _checked(handler, "the handler")
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(lambda failure: RetryAfter(math.nan))],
+        "handle",
+        with_output_check(handler, "the handler", 1_000_000),
     )
     with anyio.fail_after(1), pytest.raises(TimeoutError, match="slow") as caught:
         await handle(Message(topic="orders", partition=0, offset=0))
@@ -148,7 +160,9 @@ async def test_a_rule_that_raises_leaves_the_exception_to_the_next_rule(caplog: 
         raise ConnectionError("recovery database is down")
 
     rules = (on(TimeoutError, recover), on(Exception, dead_letter("dead")))
-    handle = _chain([ExceptionMiddleware(*rules)], "handle", _checked(handler, "the handler"))
+    handle = wrap_in_middleware(
+        [ExceptionMiddleware(*rules)], "handle", with_output_check(handler, "the handler", 1_000_000)
+    )
     [letter] = await handle(Message(topic="orders", partition=0, offset=0))
     assert letter.topic == "dead"
     assert dict(letter.headers or ())["potik.dlq.exception.type"] == "builtins.TimeoutError"

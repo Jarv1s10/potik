@@ -13,15 +13,9 @@ import anyio.lowlevel
 from anyio.lowlevel import EventLoopToken
 from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaError, KafkaException, TopicPartition
 
-from potik.core.config import _client_config
-from potik.core.consumer import _watermarks
+from potik.core._consumer import read_watermarks
+from potik.core.config import check_options, client_options
 from potik.core.types import ConsumerRecord
-
-__all__ = [
-    "PendingReply",
-    "ReplyListener",
-    "open_reply_listener",
-]
 
 logger = logging.getLogger(__name__)
 
@@ -216,13 +210,11 @@ async def open_reply_listener(
         KafkaException: If the reply topic is missing, or no broker answers.
         ValueError: If `options` override a setting that the listener owns.
     """
-    options = dict(options or {})
-    if conflicts := _LISTENER_OWNED.intersection(options):
-        raise ValueError(f"options cannot include settings that the reply listener manages: {sorted(conflicts)}")
+    options = check_options(options, _LISTENER_OWNED, "options", "the reply listener")
     consumer = Consumer(
         {
             "group.id": "potik-reply-listener",
-            **_client_config(bootstrap_servers, options),
+            **client_options(bootstrap_servers, options),
             "enable.auto.commit": False,
             "enable.auto.offset.store": False,
             "enable.partition.eof": False,
@@ -261,7 +253,7 @@ def _assign_at_end(consumer: Consumer, topic: str) -> None:
     assigned = []
     for partition in _partitions(consumer, topic, _METADATA_TIMEOUT):
         deadline = time.monotonic() + _METADATA_TIMEOUT
-        _, end = _watermarks(consumer, TopicPartition(topic, partition), deadline)
+        _, end = read_watermarks(consumer, TopicPartition(topic, partition), deadline)
         assigned.append(TopicPartition(topic, partition, end))
     consumer.assign(assigned)
 

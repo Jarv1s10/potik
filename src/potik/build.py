@@ -3,26 +3,22 @@
 from collections.abc import Awaitable, Iterable, Sequence
 from typing import cast
 
+from potik._handler_compiler import NO_CONTEXT, callable_name
 from potik.core.config import Config
-from potik.core.middleware import Middleware, _chain, _middleware_tuple
+from potik.core.middleware import Middleware, middleware_tuple, wrap_in_middleware
 from potik.core.runtime import Runtime
 from potik.core.types import ConsumerRecord, ProducerRecord, RecordHandler
-from potik.handler import _NO_CONTEXT, _callable_name
-from potik.middleware.concurrency import ConcurrencyMiddleware, _validate_limit
+from potik.middleware.concurrency import ConcurrencyMiddleware, validate_limit
 from potik.middleware.exception import ExceptionMiddleware, ExceptionRule
-from potik.middleware.topics import TopicCheckMiddleware, _declared_topics
-from potik.router import RegistrationError, Router, _Registration
-
-__all__ = [
-    "build_runtime",
-]
+from potik.middleware.topics import TopicCheckMiddleware, declared_output_topics
+from potik.router import Registration, RegistrationError, Router
 
 
 def build_runtime(
     config: Config,
     routers: Iterable[Router],
     *,
-    context: object = _NO_CONTEXT,
+    context: object = NO_CONTEXT,
     middleware: Iterable[Middleware] = (),
     exception_rules: Iterable[ExceptionRule[Exception]] = (),
     max_concurrent_calls: int | None = None,
@@ -67,24 +63,24 @@ def build_runtime(
                 ).run()
         ```
     """
-    _validate_limit(max_concurrent_calls, "max_concurrent_calls")
-    stack = _middleware_tuple(middleware)
+    validate_limit(max_concurrent_calls, "max_concurrent_calls")
+    stack = middleware_tuple(middleware)
     for item in stack:
         if isinstance(item, ExceptionMiddleware):
             raise RegistrationError("pass exception rules as build_runtime(exception_rules=...)")
     if rules := tuple(exception_rules):
         stack = (*stack, ExceptionMiddleware(*rules))
 
-    registrations: dict[str, _Registration] = {}
-    outputs = [topic for item in stack for topic in _declared_topics(item)]
+    registrations: dict[str, Registration] = {}
+    outputs = [topic for item in stack for topic in declared_output_topics(item)]
     for router in routers:
         if not isinstance(router, Router):
             raise TypeError(f"routers must be Router instances, got {type(router).__name__}")
         for topic, registration in router.registrations.items():
             if (existing := registrations.get(topic)) is not None:
                 raise RegistrationError(
-                    f"topic {topic!r} is handled by both {_callable_name(existing.handler)} "
-                    f"and {_callable_name(registration.handler)}"
+                    f"topic {topic!r} is handled by both {callable_name(existing.handler)} "
+                    f"and {callable_name(registration.handler)}"
                 )
             registrations[topic] = registration
             outputs += registration.output_topics
@@ -101,7 +97,7 @@ def build_runtime(
         else ()
     )
     handlers = {
-        topic: cast(RecordHandler, _chain(limits, "handle", _bind(registration, context)))
+        topic: cast(RecordHandler, wrap_in_middleware(limits, "handle", _bind(registration, context)))
         for topic, registration in registrations.items()
     }
 
@@ -117,8 +113,8 @@ def build_runtime(
     return Runtime(config, topics, handle, middleware=stack, max_concurrent_keys=max_concurrent_keys)
 
 
-def _bind(registration: _Registration, context: object) -> RecordHandler:
+def _bind(registration: Registration, context: object) -> RecordHandler:
     try:
         return registration.bind(context)
     except LookupError as exc:
-        raise RegistrationError(f"handler {_callable_name(registration.handler)} {exc}") from exc
+        raise RegistrationError(f"handler {callable_name(registration.handler)} {exc}") from exc

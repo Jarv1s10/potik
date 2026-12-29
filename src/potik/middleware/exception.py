@@ -12,33 +12,14 @@ from confluent_kafka import TIMESTAMP_NOT_AVAILABLE
 
 from potik.core.errors import PermanentError
 from potik.core.middleware import Middleware
-from potik.core.topics import _validate_topic
+from potik.core.topics import validate_topic_name
 from potik.core.types import ConsumerRecord, Headers, ProducerRecord, RecordHandler
-from potik.middleware.topics import NamedTopic, _declared_topics, _topic_names
+from potik.middleware.topics import NamedTopic, declared_output_topics, topic_names
 
 try:
     from opentelemetry.trace import get_current_span
 except ImportError:  # Without the otel extra, ExceptionMiddleware records nothing on spans.
     get_current_span = None  # type: ignore[assignment]
-
-__all__ = [
-    "Backoff",
-    "ExceptionMatch",
-    "ExceptionMiddleware",
-    "ExceptionRule",
-    "ExponentialBackoff",
-    "HandlerFailure",
-    "Reraise",
-    "RetryAfter",
-    "RuleDecision",
-    "dead_letter",
-    "dead_letter_headers",
-    "on",
-    "reraise",
-    "retry",
-    "retry_forever",
-    "skip",
-]
 
 type RuleDecision = RetryAfter | Sequence[ProducerRecord] | Reraise | None
 """What a rule returns.
@@ -170,7 +151,7 @@ class ExceptionMiddleware(Middleware):
             if isinstance(rule, type) or not callable(rule):
                 raise TypeError(f"rules are functions of a HandlerFailure, got {rule!r}; match types with on()")
         self._rules = rules
-        self.output_topics = tuple(topic for rule in rules for topic in _declared_topics(rule))
+        self.output_topics = tuple(topic for rule in rules for topic in declared_output_topics(rule))
 
     async def handle(self, record: ConsumerRecord, call_next: RecordHandler) -> Sequence[ProducerRecord]:
         attempt = 1
@@ -178,7 +159,7 @@ class ExceptionMiddleware(Middleware):
             try:
                 return await call_next(record)
             except Exception as exc:
-                failure = HandlerFailure(exception=_single(exc), record=record, attempt=attempt)
+                failure = HandlerFailure(exception=unwrap_single_exception(exc), record=record, attempt=attempt)
                 decision = await self._decide(failure)
                 if decision is None or isinstance(decision, Reraise):
                     raise
@@ -209,7 +190,7 @@ class ExceptionMiddleware(Middleware):
         return None
 
 
-def _single(exc: Exception) -> Exception:
+def unwrap_single_exception(exc: Exception) -> Exception:
     """Return the exception that `exc` holds if it is a group of one, e.g. nested task groups', else `exc`."""
     while isinstance(exc, ExceptionGroup) and len(exc.exceptions) == 1:
         exc = exc.exceptions[0]
@@ -249,7 +230,7 @@ def on[ExcT: Exception](
     else:
         matches = match
     return _Matched(
-        matches, cast(ExceptionRule[Exception], rule), None if topics is None else frozenset(_topic_names(topics))
+        matches, cast(ExceptionRule[Exception], rule), None if topics is None else frozenset(topic_names(topics))
     )
 
 
@@ -261,7 +242,7 @@ class _Matched:
 
     @property
     def output_topics(self) -> Sequence[str]:
-        return _declared_topics(self.rule)
+        return declared_output_topics(self.rule)
 
     def __call__(self, failure: HandlerFailure[Exception]) -> RuleDecision | Awaitable[RuleDecision]:
         if self.topics is not None and failure.record.topic() not in self.topics:
@@ -375,7 +356,7 @@ def dead_letter(
         headers: Returns the headers to add, e.g. names that your dead letter consumers expect, or `dead_letter_headers` without the exception message. Defaults to `dead_letter_headers`.
     """
     name = topic if isinstance(topic, str) else topic.name
-    _validate_topic(name)
+    validate_topic_name(name)
     return _DeadLetters(name, headers)
 
 

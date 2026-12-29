@@ -10,10 +10,6 @@ from confluent_kafka import KafkaError, Message
 
 from potik.core.offsets import OffsetPolicy, resume_or_latest
 
-__all__ = [
-    "Config",
-]
-
 # librdkafka prefetches up to 100k records per partition, 64MB in total, in responses of up to 1MB per partition, then backs off fetching for a second. Prefetch less and refill sooner, because the runtime buffers records too.
 _CONSUMER_DEFAULTS = {
     "queued.min.messages": 2000,
@@ -45,7 +41,7 @@ _CONSUMER_OWNED = frozenset(
     }
 )
 # Client options that any producer's guarantees and delivery reports depend on.
-_PRODUCER_OWNED = frozenset(
+PRODUCER_OWNED = frozenset(
     {
         "bootstrap.servers",
         "transactional.id",
@@ -58,7 +54,7 @@ _PRODUCER_OWNED = frozenset(
         "dr_msg_cb",
     }
 )
-_TRANSACTIONAL_OWNED = _PRODUCER_OWNED | {"transaction.timeout.ms", "metadata.recovery.strategy"}
+_TRANSACTIONAL_OWNED = PRODUCER_OWNED | {"transaction.timeout.ms", "metadata.recovery.strategy"}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -141,56 +137,69 @@ class Config:
             ("consumer_options", _CONSUMER_OWNED),
             ("producer_options", _TRANSACTIONAL_OWNED),
         ):
-            options = getattr(self, name)
-            if conflicts := owned.intersection(options):
-                raise ValueError(f"{name} cannot include settings that the runtime manages: {sorted(conflicts)}")
-            object.__setattr__(self, name, MappingProxyType(dict(options)))
+            options = check_options(getattr(self, name), owned, name, "the runtime")
+            object.__setattr__(self, name, MappingProxyType(options))
 
     def client_config(self) -> dict[str, Any]:
         """Return librdkafka options to connect a client of your own to the cluster, e.g. an `AdminClient`."""
-        return _client_config(self.bootstrap_servers, self.options)
-
-    def _max_message_bytes(self) -> int:
-        """Return the largest message that the runtime's producer takes."""
-        return int({**self.options, **self.producer_options}.get("message.max.bytes", _MAX_MESSAGE_BYTES))
-
-    def _consumer_config(self) -> dict[str, Any]:
-        return {
-            **_CONSUMER_DEFAULTS,
-            **self.client_config(),
-            **self.consumer_options,
-            "group.id": self.group_id,
-            "group.protocol": "consumer",  # KIP-848 broker-driven incremental rebalances
-            "enable.auto.commit": False,
-            "enable.auto.offset.store": False,
-            # Tells the runtime the offset past the transaction markers at the end of a partition (ADR 0024).
-            "enable.partition.eof": True,
-            "isolation.level": "read_committed",
-            # Out-of-range positions fail instead of silently skipping records.
-            "auto.offset.reset": "error",
-            "max.poll.interval.ms": self.max_poll_interval_ms,
-        }
-
-    def _producer_config(self, on_failed_delivery: Callable[[KafkaError, Message], None]) -> dict[str, Any]:
-        instance = {**self.options, **self.consumer_options}.get("group.instance.id")
-        # The group's length makes the ID unambiguous. Without it, group "a-b" with instance "c" and group "a" with instance "b-c" would fence each other.
-        suffix = f"{len(self.group_id)}-{self.group_id}-{instance}" if instance else uuid4()
-        return {
-            **_producer_options({**self.client_config(), **self.producer_options}),
-            "transactional.id": f"{self.transactional_id_prefix}-{suffix}",
-            "transaction.timeout.ms": self.transaction_timeout_ms,
-            # Re-bootstrapping while all brokers are down drops the connection that a pending transactional call waits on. That call then blocks forever, ignoring its timeout (librdkafka 2.16.0).
-            "metadata.recovery.strategy": "none",
-            "delivery.report.only.error": True,
-            "on_delivery": on_failed_delivery,
-        }
+        return client_options(self.bootstrap_servers, self.options)
 
 
-def _client_config(bootstrap_servers: str, options: Mapping[str, Any]) -> dict[str, Any]:
+def check_options(options: Mapping[str, Any] | None, owned: frozenset[str], name: str, owner: str) -> dict[str, Any]:
+    """Return a copy of `options`, or raise `ValueError` if they set one that `owner` manages."""
+    options = dict(options or {})
+    if conflicts := owned.intersection(options):
+        raise ValueError(f"{name} cannot include settings that {owner} manages: {sorted(conflicts)}")
+    return options
+
+
+def client_options(bootstrap_servers: str, options: Mapping[str, Any]) -> dict[str, Any]:
     """Return the options of a client to `bootstrap_servers`: potik's defaults, overridden by `options`."""
     return {**_CLIENT_DEFAULTS, **options, "bootstrap.servers": bootstrap_servers}
 
 
-def _producer_options(options: Mapping[str, Any]) -> dict[str, Any]:
+def idempotent_producer_options(options: Mapping[str, Any]) -> dict[str, Any]:
     """Return a producer's options: potik's producer defaults, overridden by `options`, made idempotent and waiting for all in-sync replicas."""
     return {**_PRODUCER_DEFAULTS, **options, "enable.idempotence": True, "acks": "all"}
+
+
+def consumer_options(config: Config) -> dict[str, Any]:
+    """Return the options of the runtime's consumer."""
+    return {
+        **_CONSUMER_DEFAULTS,
+        **config.client_config(),
+        **config.consumer_options,
+        "group.id": config.group_id,
+        "group.protocol": "consumer",  # KIP-848 broker-driven incremental rebalances
+        "enable.auto.commit": False,
+        "enable.auto.offset.store": False,
+        # Tells the runtime the offset past the transaction markers at the end of a partition (ADR 0024).
+        "enable.partition.eof": True,
+        "isolation.level": "read_committed",
+        # Out-of-range positions fail instead of silently skipping records.
+        "auto.offset.reset": "error",
+        "max.poll.interval.ms": config.max_poll_interval_ms,
+    }
+
+
+def transactional_producer_options(
+    config: Config, on_failed_delivery: Callable[[KafkaError, Message], None]
+) -> dict[str, Any]:
+    """Return the options of the runtime's transactional producer."""
+    instance = {**config.options, **config.consumer_options}.get("group.instance.id")
+    # The group's length makes the ID unambiguous. Without it, group "a-b" with instance "c" and group "a" with instance "b-c" would fence each other.
+    suffix = f"{len(config.group_id)}-{config.group_id}-{instance}" if instance else uuid4()
+    return {
+        **idempotent_producer_options({**config.client_config(), **config.producer_options}),
+        "transactional.id": f"{config.transactional_id_prefix}-{suffix}",
+        "transaction.timeout.ms": config.transaction_timeout_ms,
+        # Re-bootstrapping while all brokers are down drops the connection that a pending transactional call waits on. That call then blocks forever, ignoring its timeout (librdkafka 2.16.0).
+        "metadata.recovery.strategy": "none",
+        "delivery.report.only.error": True,
+        "on_delivery": on_failed_delivery,
+    }
+
+
+def max_message_bytes(config: Config) -> int:
+    """Return the largest message that the runtime's producer takes."""
+    return int({**config.options, **config.producer_options}.get("message.max.bytes", _MAX_MESSAGE_BYTES))

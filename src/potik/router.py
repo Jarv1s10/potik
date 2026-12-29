@@ -4,16 +4,12 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, overload
 
+from potik._handler_compiler import BindHandler, callable_name, compile_handler
 from potik.core.errors import PotikError
-from potik.handler import HandlerResult, _BindHandler, _callable_name, _compile_handler
-from potik.middleware.concurrency import _validate_limit
-from potik.middleware.topics import _topic_names
+from potik.handler import HandlerResult
+from potik.middleware.concurrency import validate_limit
+from potik.middleware.topics import topic_names
 from potik.topic import OutputTopic, Topic
-
-__all__ = [
-    "RegistrationError",
-    "Router",
-]
 
 type _UserHandler = Callable[..., Awaitable[HandlerResult]]
 
@@ -23,13 +19,13 @@ class RegistrationError(PotikError):
 
 
 @dataclass(frozen=True, slots=True)
-class _Registration:
+class Registration:
     topic: str
     handler: _UserHandler
     max_concurrent_calls: int | None
     max_concurrent_keys: int | None
     output_topics: tuple[str, ...]
-    bind: _BindHandler
+    bind: BindHandler
 
 
 class Router:
@@ -46,10 +42,10 @@ class Router:
 
     def __init__(self, *, output_topics: Iterable[OutputTopic[Any] | str] = ()) -> None:
         try:
-            self.output_topics = _topic_names(output_topics)
+            self.output_topics = topic_names(output_topics)
         except ValueError as exc:
             raise RegistrationError(str(exc)) from exc
-        self.registrations: dict[str, _Registration] = {}
+        self.registrations: dict[str, Registration] = {}
 
     @overload
     def handler[H: _UserHandler](
@@ -119,24 +115,24 @@ class Router:
         try:
             if not isinstance(topic, Topic):
                 topic = Topic(topic, bytes)
-            _validate_limit(max_concurrent_calls, "max_concurrent_calls")
-            _validate_limit(max_concurrent_keys, "max_concurrent_keys")
-            names = _topic_names(output_topics)
+            validate_limit(max_concurrent_calls, "max_concurrent_calls")
+            validate_limit(max_concurrent_keys, "max_concurrent_keys")
+            names = topic_names(output_topics)
         except ValueError as exc:
             raise RegistrationError(str(exc)) from exc
         contract, name = topic, topic.name
 
         def register(handler: _UserHandler) -> _UserHandler:
             try:
-                bind = _compile_handler(handler, contract)
+                bind = compile_handler(handler, contract)
             except ValueError as exc:
-                raise RegistrationError(f"handler {_callable_name(handler)} for topic {name!r} {exc}") from exc
+                raise RegistrationError(f"handler {callable_name(handler)} for topic {name!r} {exc}") from exc
             if (existing := self.registrations.get(name)) is not None:
                 raise RegistrationError(
-                    f"cannot register {_callable_name(handler)} for topic {name!r}, "
-                    f"which {_callable_name(existing.handler)} already handles"
+                    f"cannot register {callable_name(handler)} for topic {name!r}, "
+                    f"which {callable_name(existing.handler)} already handles"
                 )
-            self.registrations[name] = _Registration(
+            self.registrations[name] = Registration(
                 name, handler, max_concurrent_calls, max_concurrent_keys, names, bind
             )
             return handler

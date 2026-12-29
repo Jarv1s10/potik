@@ -10,7 +10,7 @@ import pytest
 from confluent_kafka import ConsumerGroupTopicPartitions, KafkaError, KafkaException, Producer, TopicPartition
 
 from potik.core import ConsumerRecord, PermanentError, ProducerRecord, Runtime, committer
-from potik.core.committer import Committer
+from potik.core._committer import Committer
 from potik.middleware import ExceptionMiddleware, on, skip
 
 pytestmark = pytest.mark.anyio

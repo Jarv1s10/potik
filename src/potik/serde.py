@@ -94,7 +94,7 @@ class Text:
     """
 
     def decoder[T](self, tp: TypeForm[T], topic_part: TopicPart, /) -> Decoder[T] | None:
-        return _text_decoder(tp)
+        return text_decoder(tp)
 
     def encoder[T](self, tp: TypeForm[T], topic_part: TopicPart, /) -> Encoder[T] | None:
         return None if (found := _text_type(tp)) is None else _ENCODE[found[0]]
@@ -103,7 +103,7 @@ class Text:
         return "Text()"
 
 
-def _text_decoder[T](tp: TypeForm[T]) -> Decoder[T] | None:
+def text_decoder[T](tp: TypeForm[T]) -> Decoder[T] | None:
     """Return `Text`'s decoder of `tp`, which also decodes headers, or None if `Text` does not support `tp`."""
     if (found := _text_type(tp)) is None:
         return None
@@ -212,7 +212,7 @@ class MsgspecJson:
                 continue
             seen.add(id(node))
             if isinstance(node, self._inspect.CustomType):
-                raise TypeError(f"msgspec does not support {_type_name(node.cls)} without hooks")
+                raise TypeError(f"msgspec does not support {type_name(node.cls)} without hooks")
             if isinstance(node, tuple):
                 pending.extend(node)
             elif isinstance(node, (self._inspect.Type, self._inspect.Field)):
@@ -222,5 +222,5 @@ class MsgspecJson:
         return "MsgspecJson()"
 
 
-def _type_name(tp: object) -> str:
+def type_name(tp: object) -> str:
     return tp.__qualname__ if isinstance(tp, type) else repr(tp)

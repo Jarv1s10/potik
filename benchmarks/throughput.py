@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tools")]
 
 from potik.core import Config, ConsumerRecord, ProducerRecord, Runtime, resume_or_earliest
-from potik.core.committer import Committer
+from potik.core._committer import Committer
 from potik.middleware import ConcurrencyMiddleware
 
 RESULTS = Path(__file__).resolve().parent / "results"

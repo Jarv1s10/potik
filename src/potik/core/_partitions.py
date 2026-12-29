@@ -14,9 +14,7 @@ from potik.core.errors import UnexpectedCancellationError
 from potik.core.types import ConsumerRecord, PartitionStatus, ProducerRecord, RecordHandler
 
 if TYPE_CHECKING:
-    from potik.core.committer import Committer
-
-__all__: list[str] = []
+    from potik.core._committer import Committer
 
 # The longest a fetch blocks for its first record, and the longest the poller waits before a fetch: for a resume while every partition is paused, then for full buffers to drain before pausing their partitions. So the poller fetches at least every 2 * POLL_TIMEOUT. It also bounds how long the poller takes to notice a shutdown, and to resume a paused partition while the others are idle.
 POLL_TIMEOUT = 0.1
@@ -30,12 +28,12 @@ _FIRST_RECORD_BYTES = 1024 * 1024
 _MAX_FETCH = 1_000_000
 
 
-def _record_bytes(record: Message) -> int:
+def record_bytes(record: Message) -> int:
     """Return the memory that a fetched record takes, approximately."""
     return len(record) + len(record.key() or b"") + _RECORD_OVERHEAD
 
 
-def _cancel_requested() -> bool:
+def cancel_requested() -> bool:
     """Return whether a cancel scope around the current code is cancelled, so a cancellation raised here is potik's own."""
     return anyio.current_effective_deadline() == -math.inf
 
@@ -315,7 +313,7 @@ class Partition:
         try:
             outputs = await handler(record)
         except anyio.get_cancelled_exc_class() as exc:
-            if _cancel_requested():
+            if cancel_requested():
                 raise
             # Raised as it is, it would end this partition's task without a failure.
             raise UnexpectedCancellationError(
@@ -556,7 +554,7 @@ class Partitions:
                     buffered = partition
                     touched.add(partition)
             if buffered is not None:
-                size = len(record) + len(record.key() or b"") + _RECORD_OVERHEAD  # _record_bytes(), inlined
+                size = record_bytes(record)
                 buffered.records.append(record)
                 buffered.sizes.append(size)
                 buffered.buffered_bytes += size

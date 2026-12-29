@@ -14,16 +14,10 @@ import confluent_kafka
 from anyio.lowlevel import EventLoopToken
 from confluent_kafka import KafkaError, KafkaException, Message
 
-from potik.core.config import _PRODUCER_OWNED, Config, _client_config, _producer_options
-from potik.core.middleware import Middleware, ProducerScope, _chain, _enter_lifespans, _middleware_tuple
-from potik.core.outputs import _message_bytes
+from potik.core._outputs import message_bytes, produce
+from potik.core.config import PRODUCER_OWNED, Config, check_options, client_options, idempotent_producer_options
+from potik.core.middleware import Middleware, ProducerScope, enter_lifespans, middleware_tuple, wrap_in_middleware
 from potik.core.types import Delivery, ProducerRecord
-
-__all__ = [
-    "Producer",
-    "open_producer",
-    "open_producer_from_config",
-]
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +48,7 @@ class Producer:
 
     def __init__(self, client: confluent_kafka.Producer, middleware: Sequence[Middleware]) -> None:
         self._client = client
-        self._send = _chain(middleware, "send", self._deliver)
+        self._send = wrap_in_middleware(middleware, "send", self._deliver)
         self._closed = False
         self._pending: set[_Pending] = set()
         self._reported: list[_Pending] = []  # the current poll's delivery reports, appended on the polling thread
@@ -90,8 +84,7 @@ class Producer:
             await self._drained.wait()
 
     async def _deliver(self, record: ProducerRecord) -> Delivery:
-        topic, key, value, headers, partition, timestamp = record
-        _message_bytes(record)  # Refuses what confluent-kafka cannot take. librdkafka checks the size.
+        message_bytes(record)  # Refuses what confluent-kafka cannot take. librdkafka checks the size.
         pending = _Pending()
         while True:
             if self._failure is not None:
@@ -99,15 +92,7 @@ class Producer:
             if self._closed:
                 raise RuntimeError("the producer is closed")
             try:
-                self._client.produce(
-                    topic,
-                    value,
-                    key,
-                    partition,
-                    on_delivery=partial(self._report, pending),
-                    timestamp=timestamp or 0,  # librdkafka reads 0 as the current time.
-                    headers=headers,
-                )
+                produce(self._client, record, partial(self._report, pending))
                 break
             except BufferError:
                 await self._room.wait()
@@ -220,13 +205,11 @@ async def open_producer(
         raise ValueError("bootstrap_servers must not be empty")
     if not close_timeout >= 0:
         raise ValueError(f"close_timeout must not be negative, got {close_timeout!r}")
-    options = dict(options or {})
-    if conflicts := _PRODUCER_OWNED.intersection(options):
-        raise ValueError(f"options cannot include settings that the producer manages: {sorted(conflicts)}")
-    middleware = _middleware_tuple(middleware)
-    scope = ProducerScope(client_options=MappingProxyType(_client_config(bootstrap_servers, options)))
-    async with _enter_lifespans(middleware, scope):
-        client = confluent_kafka.Producer(_producer_options(scope.client_options))
+    options = check_options(options, PRODUCER_OWNED, "options", "the producer")
+    middleware = middleware_tuple(middleware)
+    scope = ProducerScope(client_options=MappingProxyType(client_options(bootstrap_servers, options)))
+    async with enter_lifespans(middleware, scope):
+        client = confluent_kafka.Producer(idempotent_producer_options(scope.client_options))
         try:
             producer = Producer(client, middleware)
             # A thread rather than a task, so that the producer holds no task group open in its owner's task, whose cancel scopes would then have to nest around it.

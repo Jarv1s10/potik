@@ -18,8 +18,8 @@ from potik.core import (
     UnexpectedCancellationError,
     open_producer,
 )
-from potik.core.consumer import ConsumerThread
-from potik.core.partitions import Partition, Partitions
+from potik.core._consumer import ConsumerThread
+from potik.core._partitions import Partition, Partitions
 from potik.testing import MockCluster
 
 pytestmark = pytest.mark.anyio

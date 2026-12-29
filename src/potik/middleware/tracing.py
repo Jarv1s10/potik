@@ -39,8 +39,8 @@ from potik.core.types import (
     RecordSender,
     Transaction,
 )
-from potik.middleware.exception import _single
-from potik.middleware.semconv import _SEND, _SETTLE, _Attributes, _destination, _error_type, _operation
+from potik.middleware._semconv import SEND, SETTLE, Attributes, destination_topic, error_type, operation_attributes
+from potik.middleware.exception import unwrap_single_exception
 
 __all__ = [
     "TracingMiddleware",
@@ -48,8 +48,8 @@ __all__ = [
 
 _logger = logging.getLogger(__name__)
 
-_PROCESS = _operation("process", MessagingOperationTypeValues.PROCESS)
-_CREATE = _operation("create", MessagingOperationTypeValues.CREATE)
+_PROCESS = operation_attributes("process", MessagingOperationTypeValues.PROCESS)
+_CREATE = operation_attributes("create", MessagingOperationTypeValues.CREATE)
 
 
 def _utf8(key: bytes) -> str | None:
@@ -108,9 +108,9 @@ class TracingMiddleware(Middleware):
         self._key_text_failed = False  # Only its first error is logged.
         self._transaction_sample_ratio = transaction_sample_ratio
         # Set by the lifespan: the run's consumer group, and each client's id.
-        self._group: _Attributes = {}
-        self._consumer_id: _Attributes = {}
-        self._producer_id: _Attributes = {}
+        self._group: Attributes = {}
+        self._consumer_id: Attributes = {}
+        self._producer_id: Attributes = {}
 
     @asynccontextmanager
     async def lifespan(self, scope: RunScope | ProducerScope) -> AsyncGenerator[None]:
@@ -162,11 +162,11 @@ class TracingMiddleware(Middleware):
 
     async def commit(self, transaction: Transaction, call_next: Callable[[Transaction], Awaitable[None]]) -> None:
         outputs = transaction.outputs
-        operation, name = (_SEND, "send") if outputs else (_SETTLE, "commit")
+        operation, name = (SEND, "send") if outputs else (SETTLE, "commit")
         attributes = {**operation, **self._group, **self._producer_id}
         if outputs:
             attributes[MESSAGING_BATCH_MESSAGE_COUNT] = len(outputs)
-        if (topic := _destination(transaction)) is not None:
+        if (topic := destination_topic(transaction)) is not None:
             attributes[MESSAGING_DESTINATION_NAME] = topic
             name = f"{name} {topic}"
 
@@ -197,7 +197,7 @@ class TracingMiddleware(Middleware):
 
     async def send(self, record: ProducerRecord, call_next: RecordSender) -> Delivery:
         attributes = {
-            **_SEND,
+            **SEND,
             MESSAGING_DESTINATION_NAME: record.topic,
             **self._message(record.key, record.value),
             **self._producer_id,
@@ -239,16 +239,16 @@ class TracingMiddleware(Middleware):
         span.end()
         return _with_headers(output, carrier) if carrier else output
 
-    def _select(self, optional: _Attributes) -> _Attributes:
+    def _select(self, optional: Attributes) -> Attributes:
         return {name: value for name, value in optional.items() if name in self._attributes}
 
-    def _client_id(self, options: Mapping[str, object]) -> _Attributes:
+    def _client_id(self, options: Mapping[str, object]) -> Attributes:
         # librdkafka's default client.id, "rdkafka", identifies nothing.
         client_id = options.get("client.id")
         return self._select({MESSAGING_CLIENT_ID: str(client_id)}) if client_id else {}
 
-    def _message(self, key: bytes | None, value: bytes | None) -> _Attributes:
-        attributes: _Attributes = {MESSAGING_KAFKA_MESSAGE_TOMBSTONE: True} if value is None else {}
+    def _message(self, key: bytes | None, value: bytes | None) -> Attributes:
+        attributes: Attributes = {MESSAGING_KAFKA_MESSAGE_TOMBSTONE: True} if value is None else {}
         if MESSAGING_MESSAGE_BODY_SIZE in self._attributes:
             attributes[MESSAGING_MESSAGE_BODY_SIZE] = len(value or b"")
         selected = MESSAGING_KAFKA_MESSAGE_KEY in self._attributes
@@ -283,8 +283,8 @@ def _creation_links(outputs: Sequence[ProducerRecord]) -> list[Link]:
 def _set_error(span: Span, exc: Exception) -> None:
     """Record `exc` as raised, with every traceback, but describe the single exception of a group of one."""
     span.record_exception(exc)
-    span.set_status(StatusCode.ERROR, str(_single(exc)))
-    span.set_attribute(ERROR_TYPE, _error_type(exc))
+    span.set_status(StatusCode.ERROR, str(unwrap_single_exception(exc)))
+    span.set_attribute(ERROR_TYPE, error_type(exc))
 
 
 class _HeaderGetter(Getter[Headers]):

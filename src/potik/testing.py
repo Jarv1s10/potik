@@ -24,7 +24,7 @@ from confluent_kafka import (
 )
 
 from potik.core import Config, ConsumerRecord, ProducerRecord, Runtime, resume_or_earliest
-from potik.middleware.topics import NamedTopic, _topic_names
+from potik.middleware.topics import NamedTopic, topic_names
 
 __all__ = [
     "MockCluster",
@@ -149,7 +149,7 @@ class MockCluster:
             ValueError: If the name is invalid, or `partitions` is less than 1.
             KafkaException: If the cluster refuses the topic, e.g. one that exists.
         """
-        (name,) = _topic_names([topic])
+        (name,) = topic_names([topic])
         if type(partitions) is not int or partitions < 1:
             raise ValueError(f"partitions must be a positive integer, got {partitions!r}")
         error = _mock_api().rd_kafka_mock_topic_create(self._entered(), name.encode(), partitions, 1)
@@ -167,7 +167,7 @@ class MockCluster:
             TimeoutError: If the topic has fewer than `count` committed records, or a partition has not reached its end, after `timeout` seconds.
             KafkaException: If the topic does not exist.
         """
-        (name,) = _topic_names([topic])
+        (name,) = topic_names([topic])
         return await anyio.to_thread.run_sync(self._read, name, count, time.monotonic() + timeout)
 
     def _read(self, topic: str, count: int, deadline: float) -> list[ConsumerRecord]:

@@ -9,7 +9,7 @@ from confluent_kafka import Message, TopicPartition
 
 from potik import Config, Router, build_runtime
 from potik.core import ConsumerRecord, ProducerRecord, Runtime
-from potik.core.partitions import Partition, Partitions
+from potik.core._partitions import Partition, Partitions
 
 pytestmark = pytest.mark.anyio
 
