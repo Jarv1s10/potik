@@ -158,15 +158,19 @@ async def _call_once(middleware: Iterable[BaseMiddleware], stage: str, inner: _S
 @asynccontextmanager
 async def _enter_lifespan[T](manager: AbstractAsyncContextManager[T]) -> AsyncGenerator[T]:
     """Enter `manager`, and exit it shielded from cancellation, ignoring any suppression of the error."""
-    value = await manager.__aenter__()
-    try:
-        yield value
-    except BaseException as exc:
-        with anyio.CancelScope(shield=True):
-            await manager.__aexit__(type(exc), exc, exc.__traceback__)
-        raise
-    with anyio.CancelScope(shield=True):
-        await manager.__aexit__(None, None, None)
+    # The scope surrounds the manager's own cancel scopes, e.g. a task group's, because scopes must exit in reverse order.
+    with anyio.CancelScope() as scope:
+        error = None
+        async with manager as value:
+            try:
+                yield value
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                scope.shield = True
+        if error is not None:
+            raise error  # The manager suppressed it.
 
 
 @asynccontextmanager
