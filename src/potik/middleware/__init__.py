@@ -6,14 +6,14 @@ Tracing and metrics are in `potik.middleware.tracing` and `potik.middleware.metr
 from potik.middleware.concurrency import ConcurrencyMiddleware
 from potik.middleware.exception import (
     Backoff,
-    Decision,
-    ExceptionContext,
+    ExceptionMatch,
     ExceptionMiddleware,
+    ExceptionRule,
     ExponentialBackoff,
-    Match,
+    HandlerFailure,
     Reraise,
     RetryAfter,
-    Rule,
+    RuleDecision,
     dead_letter,
     dead_letter_headers,
     on,
@@ -22,21 +22,21 @@ from potik.middleware.exception import (
     retry_forever,
     skip,
 )
-from potik.middleware.topics import DeclaresOutputs, NamedTopic, TopicCheckError, TopicCheckMiddleware
+from potik.middleware.topics import DeclaresOutputTopics, NamedTopic, TopicCheckError, TopicCheckMiddleware
 
 __all__ = [
     "Backoff",
     "ConcurrencyMiddleware",
-    "Decision",
-    "DeclaresOutputs",
-    "ExceptionContext",
+    "DeclaresOutputTopics",
+    "ExceptionMatch",
     "ExceptionMiddleware",
+    "ExceptionRule",
     "ExponentialBackoff",
-    "Match",
+    "HandlerFailure",
     "NamedTopic",
     "Reraise",
     "RetryAfter",
-    "Rule",
+    "RuleDecision",
     "TopicCheckError",
     "TopicCheckMiddleware",
     "dead_letter",

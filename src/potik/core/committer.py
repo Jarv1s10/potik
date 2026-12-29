@@ -12,7 +12,7 @@ from confluent_kafka import KafkaError, KafkaException, Message, Producer, Topic
 from potik.core.config import Config
 from potik.core.consumer import ConsumerThread
 from potik.core.errors import PotikError
-from potik.core.middleware import BaseMiddleware, _call_once
+from potik.core.middleware import Middleware, _call_once
 from potik.core.types import ProducerRecord, Transaction
 
 __all__: list[str] = []
@@ -40,7 +40,7 @@ class Committer:
     Each transaction runs through the `commit` stage of `middleware`.
     """
 
-    def __init__(self, config: Config, consumer: ConsumerThread, middleware: Sequence[BaseMiddleware] = ()) -> None:
+    def __init__(self, config: Config, consumer: ConsumerThread, middleware: Sequence[Middleware] = ()) -> None:
         self._middleware = middleware
         self._delivery_error: KafkaError | None = None
         self._producer = Producer(config._producer_config(self._on_failed_delivery))

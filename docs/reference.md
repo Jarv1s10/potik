@@ -28,7 +28,7 @@
 
 ::: potik.serde
     options:
-      members: [Serde, AsyncSerde, SerdeContext, Decoder, Encoder, Resolver, Text, PydanticJson, MsgspecJson]
+      members: [Serde, AsyncSerde, TopicPart, Decoder, Encoder, DecoderLoader, Text, PydanticJson, MsgspecJson]
 
 ::: potik.testing
     options:

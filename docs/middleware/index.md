@@ -7,7 +7,7 @@ potik ships five middleware classes:
 | Middleware | Effect | How `potik.build_runtime()` adds it |
 | --- | --- | --- |
 | [`ExceptionMiddleware`](exceptions.md) | Retries failed handlers and writes dead letters | `exception_rules=` |
-| [`ConcurrencyMiddleware`](concurrency.md) | Limits concurrent handler calls | `max_concurrency=` |
+| [`ConcurrencyMiddleware`](concurrency.md) | Limits concurrent handler calls | `max_concurrent_calls=` |
 | [`TopicCheckMiddleware`](topic-check.md) | Fails the start if a topic is missing | On by default |
 | [`TracingMiddleware`](tracing.md) | Traces records with OpenTelemetry | `middleware=` |
 | [`MetricsMiddleware`](metrics.md) | Reports OpenTelemetry metrics | `middleware=` |
@@ -28,7 +28,7 @@ runtime = potik.build_runtime(
     [router],
     middleware=[TracingMiddleware(), MetricsMiddleware()],
     exception_rules=[on(Exception, dead_letter(dead_letters))],
-    max_concurrency=20,
+    max_concurrent_calls=20,
 )
 ```
 
@@ -37,18 +37,19 @@ The topic check runs first, at startup. Each record then passes through `middlew
 A `Producer` takes middleware too:
 
 ```python
-producer = Producer("broker:9092", middleware=[TracingMiddleware()])
+async with open_producer("broker:9092", middleware=[TracingMiddleware()]) as producer:
+    ...
 ```
 
 A middleware instance serves one runtime or one producer, once. To use the same middleware in several places, create it in a function:
 
 ```python
-def observability() -> list[BaseMiddleware]:
+def observability() -> list[Middleware]:
     return [TracingMiddleware(), MetricsMiddleware()]
 
 
 async def main() -> None:
-    async with Producer("broker:9092", middleware=observability()) as producer:
+    async with open_producer("broker:9092", middleware=observability()) as producer:
         await potik.build_runtime(config, [router], context=producer, middleware=observability()).run()
 ```
 
@@ -63,7 +64,7 @@ A [core `Runtime`](../runtime/core.md) runs only the middleware that you pass. P
 
 ## Writing middleware
 
-Subclass `BaseMiddleware` and override the stages you need:
+Subclass `Middleware` and override the stages you need:
 
 | Method | Wraps |
 | --- | --- |
@@ -79,12 +80,12 @@ import logging
 import time
 from collections.abc import Sequence
 
-from potik.core import BaseMiddleware, ConsumerRecord, ProducerRecord, RecordHandler
+from potik.core import ConsumerRecord, Middleware, ProducerRecord, RecordHandler
 
 log = logging.getLogger(__name__)
 
 
-class SlowCallLog(BaseMiddleware):
+class SlowCallLog(Middleware):
     def __init__(self, threshold: float) -> None:
         self._threshold = threshold
 
@@ -97,4 +98,4 @@ class SlowCallLog(BaseMiddleware):
                 log.warning("%s offset %d took %.1fs", record.topic(), record.offset(), elapsed)
 ```
 
-Middleware sees raw records, so it works with any handler. Pass a middleware its resources, such as a database pool, in `__init__`. Only `handle` may recover from a failure, by retrying, skipping the record, or replacing its outputs. The [API reference](../reference.md#potik.core.BaseMiddleware) describes each stage.
+Middleware sees raw records, so it works with any handler. Pass a middleware its resources, such as a database pool, in `__init__`. Only `handle` may recover from a failure, by retrying, skipping the record, or replacing its outputs. The [API reference](../reference.md#potik.core.Middleware) describes each stage.

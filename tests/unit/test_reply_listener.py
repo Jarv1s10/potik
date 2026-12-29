@@ -1,7 +1,7 @@
 """Request-reply on `MockCluster`: every replica gets the replies to its own requests."""
 
 import json
-from contextlib import ExitStack
+from contextlib import AbstractAsyncContextManager, ExitStack
 from functools import partial
 from typing import Annotated
 
@@ -16,11 +16,12 @@ from potik import (
     Header,
     Key,
     PendingReply,
-    Producer,
     ProducerRecord,
     ReplyListener,
     Router,
     Topic,
+    open_producer,
+    open_reply_listener,
 )
 from potik.testing import MockCluster
 
@@ -46,9 +47,12 @@ def request_id(record: ConsumerRecord) -> str | None:
     return next((value.decode() for name, value in record.headers() or () if name == "request-id" and value), None)
 
 
-def listener(cluster: MockCluster, correlate=request_id) -> ReplyListener:
-    return ReplyListener(
-        "replies", bootstrap_servers=cluster.bootstrap_servers, correlate=correlate, options=FAST_FETCH
+def listener(cluster: MockCluster, read_correlation_id=request_id) -> AbstractAsyncContextManager[ReplyListener]:
+    return open_reply_listener(
+        "replies",
+        bootstrap_servers=cluster.bootstrap_servers,
+        read_correlation_id=read_correlation_id,
+        options=FAST_FETCH,
     )
 
 
@@ -64,7 +68,7 @@ async def test_each_replica_gets_its_own_replies() -> None:
         cluster.create_topic(replies, partitions=3)
         async with (
             anyio.create_task_group() as tasks,
-            Producer(cluster.bootstrap_servers) as producer,
+            open_producer(cluster.bootstrap_servers) as producer,
             listener(cluster) as first,
             listener(cluster) as second,
         ):
@@ -86,14 +90,14 @@ async def test_each_replica_gets_its_own_replies() -> None:
 async def test_a_reply_may_arrive_before_the_wait() -> None:
     with MockCluster() as cluster:
         cluster.create_topic(replies)
-        async with Producer(cluster.bootstrap_servers) as producer, listener(cluster) as replica:
+        async with open_producer(cluster.bootstrap_servers) as producer, listener(cluster) as replica:
             with replica.expect("job-1") as pending:
                 await producer.send(ProducerRecord("replies", None, b"done", {"request-id": "job-1"}))
                 await arrived(pending)
                 assert (await pending.wait()).value() == b"done"
 
 
-async def test_a_reply_that_correlate_fails_on_is_dropped() -> None:
+async def test_a_reply_whose_correlation_id_cannot_be_read_is_dropped() -> None:
     """The listener logs it and keeps reading, so other requests still get their replies."""
 
     def job_id(record: ConsumerRecord) -> str | None:
@@ -101,7 +105,7 @@ async def test_a_reply_that_correlate_fails_on_is_dropped() -> None:
 
     with MockCluster() as cluster:
         cluster.create_topic(replies)
-        async with Producer(cluster.bootstrap_servers) as producer, listener(cluster, job_id) as replica:
+        async with open_producer(cluster.bootstrap_servers) as producer, listener(cluster, job_id) as replica:
             with replica.expect("job-1") as pending:
                 await producer.send(ProducerRecord("replies", b"k", None))
                 await producer.send(ProducerRecord("replies", b"k", b'{"job": "job-1"}'))
@@ -132,14 +136,11 @@ async def test_an_id_is_awaited_once_at_a_time() -> None:
 async def test_exiting_fails_awaited_replies_and_later_requests() -> None:
     with MockCluster() as cluster, ExitStack() as blocks:
         cluster.create_topic(replies)
-        replica = listener(cluster)
-        with pytest.raises(RuntimeError, match="not open"), replica.expect():
-            pass
-        async with replica:
+        async with listener(cluster) as replica:
             pending = blocks.enter_context(replica.expect("job-1"))
         with pytest.raises(RuntimeError, match="closed before the reply"):
             await pending.wait()
-        with pytest.raises(RuntimeError, match="not open"), replica.expect():
+        with pytest.raises(RuntimeError, match="listener is closed"), replica.expect():
             pass
 
 
@@ -149,11 +150,12 @@ async def test_a_missing_reply_topic_fails_the_start() -> None:
             pass
 
 
-def test_options_cannot_override_owned_settings() -> None:
+async def test_options_cannot_override_owned_settings() -> None:
     with pytest.raises(ValueError, match=r"isolation\.level"):
-        ReplyListener(
+        async with open_reply_listener(
             "replies",
             bootstrap_servers="kafka:9092",
-            correlate=request_id,
+            read_correlation_id=request_id,
             options={"isolation.level": "read_uncommitted"},
-        )
+        ):
+            pass

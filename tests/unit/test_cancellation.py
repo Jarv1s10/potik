@@ -9,14 +9,14 @@ import pytest
 from confluent_kafka import Message, TopicPartition
 
 from potik.core import (
-    BaseMiddleware,
     Config,
     ConsumerRecord,
-    Producer,
+    Middleware,
     ProducerRecord,
     Runtime,
     Transaction,
     UnexpectedCancellationError,
+    open_producer,
 )
 from potik.core.consumer import ConsumerThread
 from potik.core.partitions import Partition, Partitions
@@ -126,8 +126,8 @@ async def await_a_cancelled_task() -> None:
     await task
 
 
-@pytest.mark.parametrize("key_concurrency", [None, {"t": 10}], ids=["sequential", "by key"])
-async def test_a_handler_that_raises_a_cancellation_of_its_own_fails_its_partition(key_concurrency) -> None:
+@pytest.mark.parametrize("max_concurrent_keys", [None, {"t": 10}], ids=["sequential", "by key"])
+async def test_a_handler_that_raises_a_cancellation_of_its_own_fails_its_partition(max_concurrent_keys) -> None:
     """Raised as it is, the cancellation would end the partition's task without a failure."""
 
     async def handler(record: ConsumerRecord) -> Sequence[ProducerRecord]:
@@ -135,7 +135,7 @@ async def test_a_handler_that_raises_a_cancellation_of_its_own_fails_its_partiti
             await await_a_cancelled_task()
         return []
 
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency=key_concurrency)
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys=max_concurrent_keys)
     (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
     partitions.buffer([Message(topic="t", partition=0, offset=offset, key=b"%d" % offset) for offset in range(3)])
     committer = FakeCommitter()
@@ -148,7 +148,7 @@ async def test_a_handler_that_raises_a_cancellation_of_its_own_fails_its_partiti
 async def test_a_cancellation_that_potik_did_not_request_fails_the_run() -> None:
     """Raised as it is, it would cancel the run's tasks, and leave a run that neither fails nor stops."""
 
-    class Cancelling(BaseMiddleware):
+    class Cancelling(Middleware):
         async def commit(self, transaction: Transaction, call_next) -> None:
             await call_next(transaction)
             await await_a_cancelled_task()
@@ -160,7 +160,7 @@ async def test_a_cancellation_that_potik_did_not_request_fails_the_run() -> None
         cluster.create_topic("t")
         config = cluster.config(Config(bootstrap_servers="kafka:9092", group_id="g"))
         runtime = Runtime(config, ["t"], handler, middleware=[Cancelling()])
-        async with Producer(cluster.bootstrap_servers) as producer:
+        async with open_producer(cluster.bootstrap_servers) as producer:
             await producer.send(ProducerRecord("t", b"k", b"v"))
         with anyio.fail_after(20), pytest.raises(UnexpectedCancellationError):
             await runtime.run(handle_signals=False)

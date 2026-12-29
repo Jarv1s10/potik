@@ -69,7 +69,7 @@ def keyed(partition: int, *keys: str) -> list[Message]:
 
 
 def by_key(*keys: str, slots: int = 10) -> Partition:
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency={"t": slots})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys={"t": slots})
     (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
     partitions.buffer(keyed(0, *keys))
     return partition
@@ -107,7 +107,7 @@ async def test_a_record_that_finishes_early_waits_for_the_earlier_ones_before_it
 
 
 async def test_the_partitions_of_a_topic_share_its_slots() -> None:
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency={"t": 1})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys={"t": 1})
     zero, one = partitions.assign([TopicPartition("t", 0), TopicPartition("t", 1)]).partitions
     partitions.buffer([*keyed(0, "a"), *keyed(1, "b")])
     handler, committer = Handler(), FakeCommitter()
@@ -125,7 +125,7 @@ async def test_the_partitions_of_a_topic_share_its_slots() -> None:
 
 
 async def test_a_cancelled_partition_gives_its_slots_back_to_its_topic() -> None:
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency={"t": 2})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys={"t": 2})
     zero, one = partitions.assign([TopicPartition("t", 0), TopicPartition("t", 1)]).partitions
     partitions.buffer([*keyed(0, "a", "b"), *keyed(1, "c", "d")])
     handler, committer = Handler(), FakeCommitter()
@@ -180,7 +180,7 @@ async def test_finishing_commits_the_records_before_the_first_unfinished_one_and
 
 
 async def test_status_counts_running_calls_and_waiting_records() -> None:
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency={"t": 10})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys={"t": 10})
     (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
     partitions.buffer(keyed(0, "a", "a", "b"))
     handler, committer = Handler(), FakeCommitter()
@@ -190,12 +190,12 @@ async def test_status_counts_running_calls_and_waiting_records() -> None:
             await anyio.wait_all_tasks_blocked()
             (status,) = partitions.status()
             assert (status.running_handlers, status.buffered_records) == (2, 1)
-            assert status.handler_started_at == partition.running[0]  # The oldest call.
+            assert status.oldest_handler_started_at == partition.running[0]  # The oldest call.
             partition.cancel()
 
 
 async def test_status_counts_no_buffered_records_once_a_failure_stopped_the_partition() -> None:
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency={"t": 10})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys={"t": 10})
     (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
     partitions.buffer(keyed(0, "a", "a", "b"))  # 1 waits for 0, which fails.
     handler = Handler()
@@ -207,7 +207,7 @@ async def test_status_counts_no_buffered_records_once_a_failure_stopped_the_part
 
 
 async def test_a_record_larger_than_its_partitions_share_runs_and_its_partition_resumes_once_it_commits() -> None:
-    partitions = Partitions(max_buffered_bytes=1, key_concurrency={"t": 10})  # The least share, 16KB.
+    partitions = Partitions(max_buffered_bytes=1, max_concurrent_keys={"t": 10})  # The least share, 16KB.
     (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
     handler, committer = Handler(), FakeCommitter()
     with anyio.fail_after(5):
@@ -232,15 +232,15 @@ def test_key_concurrency_needs_subscribed_topics_and_positive_limits() -> None:
         return ()
 
     with pytest.raises(ValueError, match="not among the runtime's topics"):
-        Runtime(config, ["t"], handler, key_concurrency={"u": 1})
+        Runtime(config, ["t"], handler, max_concurrent_keys={"u": 1})
     with pytest.raises(ValueError, match="positive integer"):
-        Runtime(config, ["t"], handler, key_concurrency={"t": 0})
+        Runtime(config, ["t"], handler, max_concurrent_keys={"t": 0})
 
 
 async def test_build_runtime_runs_by_key_the_topics_of_handlers_with_key_concurrency() -> None:
     router = Router()
 
-    @router.handler("t", key_concurrency=4)
+    @router.handler("t", max_concurrent_keys=4)
     async def keyed_handler(value: bytes) -> None: ...
 
     @router.handler("u")
@@ -283,7 +283,7 @@ async def test_no_record_starts_once_finishing() -> None:
 
 
 async def test_a_failure_pauses_its_partition_at_once_while_the_records_below_it_run() -> None:
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency={"t": 10})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys={"t": 10})
     (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
     partitions.buffer(keyed(0, "a", "b"))
     handler, committer, failure = Handler(), FakeCommitter(), ValueError("bad record")
@@ -305,7 +305,7 @@ async def test_a_failure_pauses_its_partition_at_once_while_the_records_below_it
 
 
 async def test_a_failure_that_fails_the_run_cancels_every_record_at_once() -> None:
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, stop_failed_partitions=False, key_concurrency={"t": 10})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, stop_failed_partitions=False, max_concurrent_keys={"t": 10})
     (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
     partitions.buffer(keyed(0, "a", "b"))
     handler, committer = Handler(), FakeCommitter()
@@ -341,7 +341,7 @@ async def test_a_cancellation_does_not_hide_a_failure_whose_lower_records_still_
 
 async def test_keys_with_a_backlog_take_turns_with_keys_that_wait_for_a_slot() -> None:
     """With fewer slots than partitions, e.g. of a topic without keys, every partition makes progress."""
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency={"t": 1})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys={"t": 1})
     zero, one = partitions.assign([TopicPartition("t", 0), TopicPartition("t", 1)]).partitions
     partitions.buffer([*keyed(0, "a", "a"), *keyed(1, "b", "b")])
     started: list[tuple[int | None, int | None]] = []
@@ -362,7 +362,7 @@ async def test_keys_with_a_backlog_take_turns_with_keys_that_wait_for_a_slot() -
 
 
 async def test_records_without_a_key_share_one_key() -> None:
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency={"t": 10})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys={"t": 10})
     (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
     partitions.buffer([Message(topic="t", partition=0, offset=offset, value=b"x") for offset in range(3)])
     handler, committer = Handler(), FakeCommitter()
@@ -375,7 +375,7 @@ async def test_records_without_a_key_share_one_key() -> None:
 
 
 async def test_status_counts_a_record_that_waits_for_a_slot_as_buffered() -> None:
-    partitions = Partitions(max_buffered_bytes=1024 * 1024, key_concurrency={"t": 1})
+    partitions = Partitions(max_buffered_bytes=1024 * 1024, max_concurrent_keys={"t": 1})
     (partition,) = partitions.assign([TopicPartition("t", 0)]).partitions
     partitions.buffer(keyed(0, "a", "b"))
     with anyio.fail_after(5):

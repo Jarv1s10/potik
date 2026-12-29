@@ -129,7 +129,7 @@ import anyio
 import pytest
 
 from app import CONFIG, Order, accepted, build, orders
-from potik import Producer
+from potik import open_producer
 from potik.testing import MockCluster
 
 
@@ -138,12 +138,12 @@ async def test_accept():
     with MockCluster() as cluster:
         cluster.create_topic(orders)
         cluster.create_topic(accepted)
-        async with Producer(cluster.bootstrap_servers) as producer:
+        async with open_producer(cluster.bootstrap_servers) as producer:
             await producer.send(orders(Order(sku="A", amount=10), key="c1"))
         runtime = build(cluster.config(CONFIG))
         async with anyio.create_task_group() as tasks:
             await tasks.start(partial(runtime.run, handle_signals=False))
-            (record,) = await cluster.wait_records(accepted, 1)
+            (record,) = await cluster.wait_for_records(accepted, 1)
             tasks.cancel_scope.cancel()
     assert record.key() == b"c1"
     assert record.value() == b'{"sku":"A","total":12.0}'

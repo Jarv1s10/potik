@@ -68,8 +68,8 @@ def main() -> None:
     parser.add_argument("--max-buffered-bytes", type=int, default=Config.max_buffered_bytes)
     parser.add_argument("--batch", type=int, default=Config.commit_batch_size)
     parser.add_argument("--interval", type=int, default=Config.commit_interval_ms)
-    parser.add_argument("--max-concurrency", type=int, default=None)
-    parser.add_argument("--key-concurrency", type=int, default=None, help="run the inputs by key")
+    parser.add_argument("--max-concurrent-calls", type=int, default=None)
+    parser.add_argument("--max-concurrent-keys", type=int, default=None, help="run the inputs by key")
     parser.add_argument("--handler-ms", type=float, default=0, help="simulated handler latency")
     parser.add_argument("--consumer-option", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument(
@@ -179,8 +179,10 @@ async def benchmark(args: argparse.Namespace, prefix: str) -> dict:
         ),
         [source],
         handler,
-        middleware=[ConcurrencyMiddleware(max_concurrency=args.max_concurrency)] if args.max_concurrency else (),
-        key_concurrency={source: args.key_concurrency} if args.key_concurrency else None,
+        middleware=[ConcurrencyMiddleware(max_concurrent_calls=args.max_concurrent_calls)]
+        if args.max_concurrent_calls
+        else (),
+        max_concurrent_keys={source: args.max_concurrent_keys} if args.max_concurrent_keys else None,
     )
     baseline_rss = rss_mb()
     Committer._transact = transact

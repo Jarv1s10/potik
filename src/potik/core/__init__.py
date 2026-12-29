@@ -12,16 +12,16 @@ from potik.core.errors import (
     PotikError,
     UnexpectedCancellationError,
 )
-from potik.core.middleware import BaseMiddleware, ProducerScope, RunScope
+from potik.core.middleware import Middleware, ProducerScope, RunScope
 from potik.core.offsets import (
-    OffsetContext,
     OffsetPolicy,
+    PartitionOffsets,
     resume_or_earliest,
     resume_or_fail,
     resume_or_latest,
 )
-from potik.core.producer import Producer
-from potik.core.replies import PendingReply, ReplyListener
+from potik.core.producer import Producer, open_producer, open_producer_from_config
+from potik.core.replies import PendingReply, ReplyListener, open_reply_listener
 from potik.core.runtime import Runtime
 from potik.core.types import (
     ConsumerRecord,
@@ -36,15 +36,15 @@ from potik.core.types import (
 )
 
 __all__ = [
-    "BaseMiddleware",
     "Config",
     "ConsumerRecord",
     "Delivery",
     "Headers",
     "InvalidOffsetError",
     "InvalidOutputError",
-    "OffsetContext",
+    "Middleware",
     "OffsetPolicy",
+    "PartitionOffsets",
     "PartitionStatus",
     "PartitionsLostError",
     "PendingReply",
@@ -61,6 +61,9 @@ __all__ = [
     "RuntimeStatus",
     "Transaction",
     "UnexpectedCancellationError",
+    "open_producer",
+    "open_producer_from_config",
+    "open_reply_listener",
     "resume_or_earliest",
     "resume_or_fail",
     "resume_or_latest",

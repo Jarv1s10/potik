@@ -22,7 +22,7 @@ from potik.core.types import (
 )
 
 __all__ = [
-    "BaseMiddleware",
+    "Middleware",
     "ProducerScope",
     "RunScope",
 ]
@@ -56,7 +56,7 @@ class ProducerScope:
     client_options: Mapping[str, Any]
 
 
-class BaseMiddleware:
+class Middleware:
     """The base class of middleware, which wraps the stages of a `Runtime` or a `Producer`.
 
     Subclass it and override any of these stages:
@@ -100,21 +100,21 @@ class BaseMiddleware:
         return await call_next(record)
 
 
-def _middleware_tuple(middleware: Iterable[BaseMiddleware]) -> tuple[BaseMiddleware, ...]:
-    """Return `middleware` as a tuple, or raise `TypeError` if an item is not a `BaseMiddleware` instance."""
+def _middleware_tuple(middleware: Iterable[Middleware]) -> tuple[Middleware, ...]:
+    """Return `middleware` as a tuple, or raise `TypeError` if an item is not a `Middleware` instance."""
     items = tuple(middleware)
     for item in items:
-        if isinstance(item, type) and issubclass(item, BaseMiddleware):
+        if isinstance(item, type) and issubclass(item, Middleware):
             raise TypeError(f"pass a {item.__name__} instance, e.g. {item.__name__}(), not the class")
-        if not isinstance(item, BaseMiddleware):
-            raise TypeError(f"middleware must be BaseMiddleware instances, got {type(item).__name__}")
+        if not isinstance(item, Middleware):
+            raise TypeError(f"middleware must be Middleware instances, got {type(item).__name__}")
     return items
 
 
-def _chain(middleware: Iterable[BaseMiddleware], stage: str, inner: _Stage) -> _Stage:
+def _chain(middleware: Iterable[Middleware], stage: str, inner: _Stage) -> _Stage:
     """Wrap `inner` in the middleware that override `stage`, outermost first."""
     for item in reversed(tuple(middleware)):
-        if getattr(type(item), stage) is not getattr(BaseMiddleware, stage):
+        if getattr(type(item), stage) is not getattr(Middleware, stage):
             inner = partial(getattr(item, stage), call_next=inner)
     return inner
 
@@ -130,7 +130,7 @@ def _checked(handler: RecordHandler, source: str, max_message_bytes: int = _MAX_
     return handle
 
 
-async def _call_once(middleware: Iterable[BaseMiddleware], stage: str, inner: _Stage, *args: object) -> None:
+async def _call_once(middleware: Iterable[Middleware], stage: str, inner: _Stage, *args: object) -> None:
     """Run `inner` through `stage`'s middleware, which can neither skip, repeat, nor suppress it."""
     called = False
     outcome: list[BaseException | None] = []  # set once inner finishes
@@ -174,9 +174,7 @@ async def _enter_lifespan[T](manager: AbstractAsyncContextManager[T]) -> AsyncGe
 
 
 @asynccontextmanager
-async def _enter_lifespans(
-    middleware: Iterable[BaseMiddleware], scope: RunScope | ProducerScope
-) -> AsyncGenerator[None]:
+async def _enter_lifespans(middleware: Iterable[Middleware], scope: RunScope | ProducerScope) -> AsyncGenerator[None]:
     """Enter the middleware's lifespans, outermost first, like `_enter_lifespan`, and exit them in reverse.
 
     Raises:
@@ -198,4 +196,4 @@ async def _enter_lifespans(
 
 
 # The instances whose lifespan an owner entered, by identity, since their state then belongs to that owner. An entry goes with its instance, so a new instance at the same address is not mistaken for it.
-_entered: weakref.WeakValueDictionary[int, BaseMiddleware] = weakref.WeakValueDictionary()
+_entered: weakref.WeakValueDictionary[int, Middleware] = weakref.WeakValueDictionary()

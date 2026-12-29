@@ -24,7 +24,7 @@ from opentelemetry.semconv.attributes import error_attributes
 from opentelemetry.trace import SpanKind, StatusCode
 
 from potik import Config, ConsumerRecord, Delivery, ProducerRecord, RuntimeStatus
-from potik.core import BaseMiddleware, PartitionStatus, ProducerScope, RunScope
+from potik.core import Middleware, PartitionStatus, ProducerScope, RunScope
 from potik.core.types import Transaction
 from potik.middleware.metrics import MetricsMiddleware
 from potik.middleware.tracing import TracingMiddleware
@@ -48,7 +48,7 @@ RUN = RunScope(
 OUTPUTS = [ProducerRecord("confirmed", b"customer-1", b"ok"), ProducerRecord("audit", None, None, partition=0)]
 
 
-async def drive(middleware: BaseMiddleware) -> None:
+async def drive(middleware: Middleware) -> None:
     """Handle and commit a record, commit no outputs, handle another record, and send through a producer."""
 
     async def handler(record: ConsumerRecord) -> Sequence[ProducerRecord]:
@@ -200,8 +200,8 @@ async def test_metrics_count_the_stopped_partitions_of_every_run(named: tuple[bo
                 partition=partition,
                 buffered_records=0,
                 running_handlers=0,
-                paused=failure is not None,
-                handler_started_at=None,
+                is_paused=failure is not None,
+                oldest_handler_started_at=None,
                 failure=failure,
             )
             for partition, failure in enumerate(failures)

@@ -28,7 +28,7 @@ async def test_retry_backoff_holds_no_slot() -> None:
         return ()
 
     retrying = ExceptionMiddleware(on(TimeoutError, retry(max_attempts=2, backoff=lambda _: 60)))
-    handle = _chain([retrying, ConcurrencyMiddleware(max_concurrency=1)], "handle", handler)
+    handle = _chain([retrying, ConcurrencyMiddleware(max_concurrent_calls=1)], "handle", handler)
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(handle, record("a"))
         await anyio.wait_all_tasks_blocked()  # "a" now backs off before its second attempt.
@@ -46,7 +46,7 @@ async def test_waiting_for_a_topic_slot_holds_no_shared_slot() -> None:
             await release.wait()
         return ()
 
-    handle = _chain([ConcurrencyMiddleware(max_concurrency=2, per_topic={"a": 1})], "handle", handler)
+    handle = _chain([ConcurrencyMiddleware(max_concurrent_calls=2, per_topic={"a": 1})], "handle", handler)
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(handle, record("a"))  # holds the slot of "a" and a shared one
         tasks.start_soon(handle, record("a"))  # waits for the slot of "a"

@@ -351,8 +351,8 @@ def _status(partition: Partition, running: dict[int, float]) -> PartitionStatus:
         partition=partition.partition,
         buffered_records=len(partition.records) + partition.queued,
         running_handlers=len(running),
-        paused=partition.paused,
-        handler_started_at=next(iter(running.values()), None),
+        is_paused=partition.paused,
+        oldest_handler_started_at=next(iter(running.values()), None),
         failure=partition.failure,
     )
 
@@ -381,7 +381,7 @@ class Assigned:
 class Partitions:
     """The assigned partitions, and the flow control that keeps their buffers within `max_buffered_bytes`.
 
-    The partitions of the topics in `key_concurrency` run their records by key, and each topic's partitions share its number of slots, one per key in progress. The others run one record at a time.
+    The partitions of the topics in `max_concurrent_keys` run their records by key, and each topic's partitions share its number of slots, one per key in progress. The others run one record at a time.
 
     Each partition gets an equal share of the budget, at least 16KB, recomputed on every assignment change. A fetch takes about half a share: as many records as fit, at the mean size of the previous fetch's records. A partition's records arrive a record batch at a time, and pausing it drops the rest of a batch, which librdkafka then fetches again, so a share should hold at least one of its producers' batches. Before a fetch, a partition that holds more than the other half is paused, unless its running handlers drain the excess within the poll timeout. A paused partition resumes once its buffer drains to a quarter. A partition stopped after a handler failure or a fetch error stays paused, and drops records fetched before its pause took effect.
 
@@ -393,11 +393,11 @@ class Partitions:
         max_buffered_bytes: int,
         *,
         stop_failed_partitions: bool = True,
-        key_concurrency: Mapping[str, int] | None = None,
+        max_concurrent_keys: Mapping[str, int] | None = None,
     ) -> None:
         self._max_buffered_bytes = max_buffered_bytes
         self._stop_failed_partitions = stop_failed_partitions
-        self._slots = {topic: anyio.Semaphore(limit) for topic, limit in (key_concurrency or {}).items()}
+        self._slots = {topic: anyio.Semaphore(limit) for topic, limit in (max_concurrent_keys or {}).items()}
         self._partitions: dict[TopicPartition, Partition] = {}
         self._fetch_bytes, _, _ = self._share()
         self._mean_record_bytes = _FIRST_RECORD_BYTES  # the mean size of the previous fetch's records

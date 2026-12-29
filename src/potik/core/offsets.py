@@ -5,22 +5,22 @@ from collections.abc import Callable
 from potik.core.errors import InvalidOffsetError
 
 __all__ = [
-    "OffsetContext",
     "OffsetPolicy",
+    "PartitionOffsets",
     "resume_or_earliest",
     "resume_or_fail",
     "resume_or_latest",
 ]
 
 
-class OffsetContext:
-    """What an offset policy decides on: a newly assigned partition, its committed offset, and its log's bounds.
+class PartitionOffsets:
+    """The offsets of a newly assigned partition, which an offset policy picks its start from: the committed one, and its log's bounds.
 
     Args:
         topic: The partition's topic.
         partition: The partition's number.
         committed: The committed offset, or None if there is none.
-        watermarks: Returns the log's first and end offsets. The context calls it only once a policy reads `earliest` or `latest`, and at most once, because the runtime asks the broker. In tests, pass e.g. `lambda: (0, 100)`.
+        watermarks: Returns the log's first and end offsets. It is called only once a policy reads `earliest` or `latest`, and at most once, because the runtime asks the broker. In tests, pass e.g. `lambda: (0, 100)`.
 
     Attributes:
         topic: The partition's topic.
@@ -53,43 +53,43 @@ class OffsetContext:
         return self._bounds
 
 
-type OffsetPolicy = Callable[[OffsetContext], int]
+type OffsetPolicy = Callable[[PartitionOffsets], int]
 """A function that returns where a newly assigned partition starts, e.g. `resume_or_earliest`.
 
 It returns the committed offset or an offset within the log, else the run fails with `InvalidOffsetError`. If it returns another offset than the committed one, the runtime commits it before handling, so a restart resumes from it. An offset below the committed one handles records again, whose outputs may already be committed, and an offset above it skips records. It runs on the consumer's thread during the rebalance, so it must be synchronous and return quickly. `rebalance_timeout_ms` bounds the whole assignment.
 """
 
 
-def resume_or_latest(context: OffsetContext) -> int:
+def resume_or_latest(offsets: PartitionOffsets) -> int:
     """Resume the committed offset, or start at the end of the log."""
-    return context.latest if context.committed is None else context.committed
+    return offsets.latest if offsets.committed is None else offsets.committed
 
 
-def resume_or_earliest(context: OffsetContext) -> int:
+def resume_or_earliest(offsets: PartitionOffsets) -> int:
     """Resume the committed offset, or start at the beginning of the log."""
-    return context.earliest if context.committed is None else context.committed
+    return offsets.earliest if offsets.committed is None else offsets.committed
 
 
-def resume_or_fail(context: OffsetContext) -> int:
+def resume_or_fail(offsets: PartitionOffsets) -> int:
     """Resume the committed offset, or fail the run with `InvalidOffsetError`."""
-    if context.committed is None:
+    if offsets.committed is None:
         raise InvalidOffsetError(
-            f"no committed offset for {context.topic}[{context.partition}], which resume_or_fail requires; "
+            f"no committed offset for {offsets.topic}[{offsets.partition}], which resume_or_fail requires; "
             "use resume_or_earliest or resume_or_latest to start partitions without one"
         )
-    return context.committed
+    return offsets.committed
 
 
-def _resolve_offset(policy: OffsetPolicy, context: OffsetContext) -> int:
-    offset = policy(context)
+def _resolve_offset(policy: OffsetPolicy, offsets: PartitionOffsets) -> int:
+    offset = policy(offsets)
     if type(offset) is not int:
         raise InvalidOffsetError(
-            f"offset policy returned {offset!r} for {context.topic}[{context.partition}], not an int"
+            f"offset policy returned {offset!r} for {offsets.topic}[{offsets.partition}], not an int"
         )
     # The client range-checks a committed offset (auto.offset.reset=error).
-    if offset != context.committed and not context.earliest <= offset <= context.latest:
+    if offset != offsets.committed and not offsets.earliest <= offset <= offsets.latest:
         raise InvalidOffsetError(
-            f"offset policy picked {offset} for {context.topic}[{context.partition}], which is neither the "
-            f"committed offset {context.committed} nor within the log [{context.earliest}, {context.latest}]"
+            f"offset policy picked {offset} for {offsets.topic}[{offsets.partition}], which is neither the "
+            f"committed offset {offsets.committed} nor within the log [{offsets.earliest}, {offsets.latest}]"
         )
     return offset

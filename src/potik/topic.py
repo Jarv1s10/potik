@@ -9,7 +9,7 @@ from potik.core.errors import PermanentError, PotikError
 from potik.core.topics import _validate_topic
 from potik.core.types import Headers, ProducerRecord
 from potik.middleware.topics import NamedTopic
-from potik.serde import AsyncSerde, Decoder, Encoder, Resolver, Serde, SerdeContext, Text, _type_name
+from potik.serde import AsyncSerde, Decoder, DecoderLoader, Encoder, Serde, Text, TopicPart, _type_name
 
 __all__ = [
     "EncodeError",
@@ -43,15 +43,15 @@ _PROMOTED: dict[type, tuple[type, ...]] = {float: (float, int), complex: (comple
 
 @dataclass(frozen=True, slots=True)
 class _Codec[T]:
-    """Converts a topic's keys or values. Exactly one of `decode` and `resolve` is set, by the serde's kind."""
+    """Converts a topic's keys or values. Exactly one of `decode` and `load_decoder` is set, by the serde's kind."""
 
     decode: Decoder[T] | None
-    resolve: Resolver[T] | None
+    load_decoder: DecoderLoader[T] | None
     encode: Encoder[T]
     instance_of: type | tuple[type, ...] | None  # the classes of the objects to encode, if isinstance() can check them
 
     async def decoded(self, data: bytes) -> T:
-        decode = self.decode if self.resolve is None else await self.resolve(data)
+        decode = self.decode if self.load_decoder is None else await self.load_decoder(data)
         return cast(Decoder[T], decode)(data)
 
 
@@ -124,7 +124,7 @@ class Topic(Generic[_V, _K]):
         for given in (serde, key_serde):
             if isinstance(given, Serde) == isinstance(given, AsyncSerde):
                 raise TypeError(
-                    f"a serde is a Serde or an AsyncSerde, with encoder() and either decoder() or resolver(), "
+                    f"a serde is a Serde or an AsyncSerde, with encoder() and either decoder() or decoder_loader(), "
                     f"got {type(given).__name__}"
                 )
         set_field = super().__setattr__
@@ -134,8 +134,8 @@ class Topic(Generic[_V, _K]):
             ("key_type", key_type),
             ("serde", serde),
             ("key_serde", key_serde),
-            ("_value", _codec(SerdeContext(name, "value"), serde, value_type)),
-            ("_key", _codec(SerdeContext(name, "key"), key_serde, key_type)),
+            ("_value", _codec(TopicPart(name, "value"), serde, value_type)),
+            ("_key", _codec(TopicPart(name, "key"), key_serde, key_type)),
         ):
             set_field(field, value)
 
@@ -217,23 +217,23 @@ class Topic(Generic[_V, _K]):
         return f"Topic({self.name!r}, {_type_name(self.value_type)}{key_type})"
 
 
-def _codec(context: SerdeContext, serde: Serde | AsyncSerde, tp: TypeForm[Any]) -> _Codec[Any]:
-    topic, part = context.topic, f"{context.part}s"
+def _codec(topic_part: TopicPart, serde: Serde | AsyncSerde, tp: TypeForm[Any]) -> _Codec[Any]:
+    topic, part = topic_part.topic, f"{topic_part.part}s"
     try:
         if isinstance(serde, Serde):
-            decode, resolve = serde.decoder(tp, context), None
+            decode, load_decoder = serde.decoder(tp, topic_part), None
         else:
-            decode, resolve = None, serde.resolver(tp, context)
-        encode = serde.encoder(tp, context)
+            decode, load_decoder = None, serde.decoder_loader(tp, topic_part)
+        encode = serde.encoder(tp, topic_part)
     except Exception as exc:  # e.g. pydantic's PydanticSchemaGenerationError
         raise TypeError(f"topic {topic!r}: {serde!r} cannot take {_type_name(tp)} {part}: {exc}") from exc
-    if (decode is None and resolve is None) or encode is None:
-        option = "key_serde" if context.part == "key" else "serde"
+    if (decode is None and load_decoder is None) or encode is None:
+        option = "key_serde" if topic_part.part == "key" else "serde"
         raise TypeError(
             f"topic {topic!r}: {serde!r} does not take {_type_name(tp)} {part}; "
             f"pass a serde that does, e.g. {option}=PydanticJson()"
         )
-    return _Codec(decode, resolve, encode, _instance_of(tp))
+    return _Codec(decode, load_decoder, encode, _instance_of(tp))
 
 
 def _instance_of(tp: object) -> type | tuple[type, ...] | None:

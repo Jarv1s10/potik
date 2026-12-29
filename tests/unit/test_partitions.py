@@ -215,23 +215,23 @@ async def test_an_end_past_the_committed_offset_commits_once_nothing_is_buffered
     assert partitions.buffer([end(0, 5)]) == ([], [])  # librdkafka reports an end again after a pause.
 
 
-@pytest.mark.parametrize("key_concurrency", [None, {"t": 10}], ids=["sequential", "by key"])
-async def test_an_end_reached_before_its_records_are_handled_commits_with_the_last_one(key_concurrency) -> None:
-    partitions = Partitions(max_buffered_bytes=BUDGET, key_concurrency=key_concurrency)
+@pytest.mark.parametrize("max_concurrent_keys", [None, {"t": 10}], ids=["sequential", "by key"])
+async def test_an_end_reached_before_its_records_are_handled_commits_with_the_last_one(max_concurrent_keys) -> None:
+    partitions = Partitions(max_buffered_bytes=BUDGET, max_concurrent_keys=max_concurrent_keys)
     (partition,) = partitions.assign([tp(0, 0)]).partitions
     assert partitions.buffer([*records(0, 3), end(0, 5)]) == ([], [])
     assert await handle(partition) == [1, 2, 5]
 
-    partitions = Partitions(max_buffered_bytes=BUDGET, key_concurrency=key_concurrency)
+    partitions = Partitions(max_buffered_bytes=BUDGET, max_concurrent_keys=max_concurrent_keys)
     (partition,) = partitions.assign([tp(0, 0)]).partitions
     first, *_, last = records(0, 9)
     partitions.buffer([first, end(0, 5), last])  # More records came after the end.
     assert await handle(partition) == [1, 9]
 
 
-@pytest.mark.parametrize("key_concurrency", [None, {"t": 10}], ids=["sequential", "by key"])
-async def test_an_end_never_commits_past_a_record_that_failed(key_concurrency) -> None:
-    partitions = Partitions(max_buffered_bytes=BUDGET, key_concurrency=key_concurrency)
+@pytest.mark.parametrize("max_concurrent_keys", [None, {"t": 10}], ids=["sequential", "by key"])
+async def test_an_end_never_commits_past_a_record_that_failed(max_concurrent_keys) -> None:
+    partitions = Partitions(max_buffered_bytes=BUDGET, max_concurrent_keys=max_concurrent_keys)
     (partition,) = partitions.assign([tp(0, 0)]).partitions
     partitions.buffer([*records(0, 3), end(0, 5)])
     assert await handle(partition, failing=2) == [1, 2]

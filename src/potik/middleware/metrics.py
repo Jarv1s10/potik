@@ -27,7 +27,7 @@ from opentelemetry.semconv._incubating.metrics.messaging_metrics import (
 from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.util.types import AttributeValue
 
-from potik.core.middleware import BaseMiddleware, ProducerScope, RunScope
+from potik.core.middleware import Middleware, ProducerScope, RunScope
 from potik.core.types import (
     ConsumerRecord,
     Delivery,
@@ -54,7 +54,7 @@ _PROCESS: _Attributes = {**_KAFKA, MESSAGING_OPERATION_NAME: "process"}
 _SENT: _Attributes = {**_KAFKA, MESSAGING_OPERATION_NAME: "send"}
 
 
-class MetricsMiddleware(BaseMiddleware):
+class MetricsMiddleware(Middleware):
     """Measures handler calls, transactions, and `Producer` sends with the OpenTelemetry messaging metrics.
 
     - `messaging.client.consumed.messages` counts the records that the run passes to its handler, per topic. Its `messaging.operation.name` is `process`, the operation that delivers the records to the application.

@@ -93,7 +93,7 @@ def _consumed(record: ProducerRecord, offset: int) -> ConsumerRecord:
 class MockCluster:
     """An in-process Kafka cluster that runs a whole app in a test, without a broker.
 
-    The app's own clients connect to it, so its runtime, middleware, and topic check run as in production. Point the app at the cluster with `config()`, create its topics, run the app, and wait for its outputs with `wait_records()`.
+    The app's own clients connect to it, so its runtime, middleware, and topic check run as in production. Point the app at the cluster with `config()`, create its topics, run the app, and wait for its outputs with `wait_for_records()`.
 
     The cluster has one broker. It creates no topic on its own, so a topic that the test did not create fails the app's start. It commits transactions and hides uncommitted outputs from readers. It does not store the offsets that a transaction commits, and it does not fence stale group members. So a restarted app handles its input again, and only a real broker can test what a run committed.
 
@@ -108,12 +108,12 @@ class MockCluster:
             with MockCluster() as cluster:
                 cluster.create_topic(orders)
                 cluster.create_topic(accepted)
-                async with Producer(cluster.bootstrap_servers) as producer:
+                async with open_producer(cluster.bootstrap_servers) as producer:
                     await producer.send(orders(Order(sku="A"), key="c1"))
                 runtime = build(cluster.config(CONFIG))  # your service's potik.build_runtime(...)
                 async with anyio.create_task_group() as tasks:
                     await tasks.start(partial(runtime.run, handle_signals=False))
-                    (record,) = await cluster.wait_records(accepted, 1)
+                    (record,) = await cluster.wait_for_records(accepted, 1)
                     tasks.cancel_scope.cancel()  # shuts the run down gracefully
         ```
     """
@@ -156,7 +156,9 @@ class MockCluster:
         if error:
             raise KafkaException(KafkaError(error))
 
-    async def wait_records(self, topic: NamedTopic | str, count: int, *, timeout: float = 10.0) -> list[ConsumerRecord]:
+    async def wait_for_records(
+        self, topic: NamedTopic | str, count: int, *, timeout: float = 10.0
+    ) -> list[ConsumerRecord]:
         """Read `topic` until it has at least `count` committed records and every partition has reached its end.
 
         It returns every record that it read, which may be more than `count`. A topic that keeps receiving records may time out. A record counts once a `read_committed` consumer can read it. A `Producer` send counts at once, and a handler's output once its transaction commits. Each partition's records come in offset order.

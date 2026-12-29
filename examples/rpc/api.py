@@ -15,7 +15,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
-from potik import ConsumerRecord, Producer, ReplyListener
+from potik import ConsumerRecord, Producer, ReplyListener, open_producer, open_reply_listener
 
 TIMEOUT = 10.0
 
@@ -31,8 +31,8 @@ async def lifespan(api: Starlette) -> AsyncGenerator[dict[str, Producer | ReplyL
     setup("api")
     # The listener opens before the app takes requests, so it reads the reply to each of them.
     async with (
-        Producer(BOOTSTRAP) as producer,
-        ReplyListener(statuses.name, bootstrap_servers=BOOTSTRAP, correlate=correlation_id) as listener,
+        open_producer(BOOTSTRAP) as producer,
+        open_reply_listener(statuses.name, bootstrap_servers=BOOTSTRAP, read_correlation_id=correlation_id) as listener,
     ):
         yield {"producer": producer, "listener": listener}
 

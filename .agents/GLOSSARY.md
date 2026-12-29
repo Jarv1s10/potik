@@ -82,7 +82,7 @@ The service that handles a request and returns its reply as an Output, copying t
 
 ### Correlation ID
 
-The ID that pairs a reply with its request. The app chooses where it travels, e.g. a header or a field of the value. potik sets no convention, and the Reply listener reads it from each reply with the app's `correlate` function.
+The ID that pairs a reply with its request. The app chooses where it travels, e.g. a header or a field of the value. potik sets no convention, and the Reply listener reads it from each reply with the app's `read_correlation_id` function.
 
 ### Stage
 

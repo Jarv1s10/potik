@@ -12,11 +12,11 @@ from confluent_kafka import KafkaError, KafkaException, TopicCollection
 from confluent_kafka.admin import AdminClient
 
 from potik.core.errors import PotikError
-from potik.core.middleware import BaseMiddleware, ProducerScope, RunScope
+from potik.core.middleware import Middleware, ProducerScope, RunScope
 from potik.core.topics import _validate_topics
 
 __all__ = [
-    "DeclaresOutputs",
+    "DeclaresOutputTopics",
     "NamedTopic",
     "TopicCheckError",
     "TopicCheckMiddleware",
@@ -43,7 +43,7 @@ def _topic_names(topics: Iterable[NamedTopic | str]) -> tuple[str, ...]:
 
 
 @runtime_checkable
-class DeclaresOutputs(Protocol):
+class DeclaresOutputTopics(Protocol):
     """A middleware or exception rule with `output_topics`, the topics that it writes records to.
 
     `dead_letter()` rules declare their dead letter topic this way, for example. `potik.build_runtime()` adds the declared topics of its middleware and exception rules to its topic check. They do not restrict where records go.
@@ -57,7 +57,7 @@ class DeclaresOutputs(Protocol):
 
 def _declared_topics(item: object) -> tuple[str, ...]:
     """Return the valid topic names that `item` declares, or none if it declares nothing."""
-    return _validate_topics(item.output_topics) if isinstance(item, DeclaresOutputs) else ()
+    return _validate_topics(item.output_topics) if isinstance(item, DeclaresOutputTopics) else ()
 
 
 class TopicCheckError(PotikError):
@@ -79,7 +79,7 @@ class TopicCheckError(PotikError):
         self.unauthorized = unauthorized
 
 
-class TopicCheckMiddleware(BaseMiddleware):
+class TopicCheckMiddleware(Middleware):
     """Checks that topics exist before a run or a `Producer` starts, and fails the start otherwise.
 
     Put it first, so that a missing topic fails the start before other lifespans open resources. `potik.build_runtime()` puts one first, with its handled topics and every output topic that its handlers, routers, middleware, and exception rules declare, unless `check_topics=False`.

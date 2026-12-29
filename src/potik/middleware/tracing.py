@@ -29,7 +29,7 @@ from opentelemetry.semconv._incubating.attributes.messaging_attributes import (
 from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.trace import Link, Span, SpanKind, StatusCode, TracerProvider
 
-from potik.core.middleware import BaseMiddleware, ProducerScope, RunScope
+from potik.core.middleware import Middleware, ProducerScope, RunScope
 from potik.core.types import (
     ConsumerRecord,
     Delivery,
@@ -59,7 +59,7 @@ def _utf8(key: bytes) -> str | None:
         return None
 
 
-class TracingMiddleware(BaseMiddleware):
+class TracingMiddleware(Middleware):
     """Traces each record's handling, its outputs to the transaction that commits them, and each `Producer` send.
 
     It creates these spans:

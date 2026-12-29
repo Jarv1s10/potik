@@ -30,7 +30,7 @@ from typing_extensions import Sentinel, TypeVar
 
 from potik.core.errors import PermanentError, PotikError
 from potik.core.types import ConsumerRecord, ProducerRecord, RecordHandler
-from potik.serde import Decoder, Resolver, _text_decoder, _type_name
+from potik.serde import Decoder, DecoderLoader, _text_decoder, _type_name
 from potik.topic import Topic, _Codec
 
 __all__ = [
@@ -199,7 +199,7 @@ class _Part:
     description: str
     get: Callable[[ConsumerRecord], bytes | None]
     decode: Decoder | None
-    resolve: Resolver | None
+    load_decoder: DecoderLoader | None
     takers: int = 0
 
 
@@ -210,23 +210,23 @@ class _Graph:
     topic: Topic[Any, Any]
     # Each compiled dependency, which is None while its own parameters compile.
     dependencies: dict[Callable[..., Any], _Dependency | None] = field(default_factory=dict)
-    parts: dict[tuple[str, object, Resolver | None], _Part] = field(default_factory=dict)
+    parts: dict[tuple[str, object, DecoderLoader | None], _Part] = field(default_factory=dict)
 
     def take(
         self,
         description: str,
         get: Callable[[ConsumerRecord], bytes | None],
         decode: Decoder | None,
-        resolve: Resolver | None,
+        load_decoder: DecoderLoader | None,
         alike: object = None,
     ) -> _Part:
         """Return the part that `description` names, as parameters that decode it alike take it, and count one more of them.
 
-        Parameters decode a part alike if they have the same decoder and resolver, or, if given, the same `alike`.
+        Parameters decode a part alike if they have the same decoder and decoder loader, or, if given, the same `alike`.
         """
-        key = (description, decode if alike is None else alike, resolve)
+        key = (description, decode if alike is None else alike, load_decoder)
         if (part := self.parts.get(key)) is None:
-            part = self.parts[key] = _Part(description, get, decode, resolve)
+            part = self.parts[key] = _Part(description, get, decode, load_decoder)
         part.takers += 1
         return part
 
@@ -348,8 +348,8 @@ def _bind(parameter: inspect.Parameter, graph: _Graph) -> tuple[int, Any, bool]:
     inner, nullable = _split_optional(tp)
     topic = graph.topic
     if isinstance(source, Key):
-        decode, resolve = _topic_decoder(topic, tp, inner, topic.key_type, topic._key, "keys")
-        return _PENDING, (graph.take("key", _read_key, decode, resolve), parameter, nullable), False
+        decode, load_decoder = _topic_decoder(topic, tp, inner, topic.key_type, topic._key, "keys")
+        return _PENDING, (graph.take("key", _read_key, decode, load_decoder), parameter, nullable), False
     if isinstance(source, Header):
         name = source.name
         if (decode := source.decoder) is None and inner is not bytes and (decode := _text_decoder(inner)) is None:
@@ -362,8 +362,8 @@ def _bind(parameter: inspect.Parameter, graph: _Graph) -> tuple[int, Any, bool]:
         # Text makes a decoder of a subclass for each parameter, so its decoders are alike if their types are.
         part = graph.take(f"header {name!r}", last_header, decode, None, None if source.decoder else inner)
         return _PENDING, (part, parameter, nullable), False
-    decode, resolve = _topic_decoder(topic, tp, inner, topic.value_type, topic._value, "values")
-    return _PENDING, (graph.take("value", _read_value, decode, resolve), parameter, nullable), True
+    decode, load_decoder = _topic_decoder(topic, tp, inner, topic.value_type, topic._value, "values")
+    return _PENDING, (graph.take("value", _read_value, decode, load_decoder), parameter, nullable), True
 
 
 # The record's own methods, not Message's, so that a record that middleware passes on, e.g. a subclass with a decrypted value, reads as it does for the handler.
@@ -377,9 +377,9 @@ def _finish(arguments: tuple[_Argument, ...]) -> tuple[_Argument, ...]:
     for name, how, source in arguments:
         if how == _PENDING:
             part, parameter, nullable = source
-            shared = part.takers > 1 and (part.decode is not None or part.resolve is not None)
+            shared = part.takers > 1 and (part.decode is not None or part.load_decoder is not None)
             source = _extractor(parameter, part, nullable, shared)
-            if part.resolve is None:
+            if part.load_decoder is None:
                 how = _SHARED_PART if shared else _PART
             else:
                 how = _ASYNC_SHARED_PART if shared else _ASYNC_PART
@@ -522,8 +522,8 @@ def _topic_decoder(
     expected: object,
     codec: _Codec[Any],
     part: str,
-) -> tuple[Decoder | None, Resolver | None]:
-    """Return the topic's decoder and resolver of its keys or values, or neither for `bytes`, taken as they are.
+) -> tuple[Decoder | None, DecoderLoader | None]:
+    """Return the topic's decoder and decoder loader of its keys or values, or neither for `bytes`, taken as they are.
 
     A parameter takes the topic's type `expected` as declared, e.g. `str | None`, or as `inner`, the parameter's type without None, where None stands for a null key or value.
     """
@@ -531,7 +531,7 @@ def _topic_decoder(
         return None, None
     if expected not in (tp, inner):
         raise TypeError(f"topic {topic.name!r} has {part} of {_type_name(expected)}, not {_type_name(tp)}")
-    return codec.decode, codec.resolve
+    return codec.decode, codec.load_decoder
 
 
 def _extractor(parameter: inspect.Parameter, part: _Part, nullable: bool, shared: bool) -> Callable[..., Any]:
@@ -540,7 +540,7 @@ def _extractor(parameter: inspect.Parameter, part: _Part, nullable: bool, shared
     A null part takes the parameter's default if it has one, else None if its type allows None, else fails. A part that fails to decode raises `DecodeError`, which names the parameter that decoded it first.
     """
     name, default = parameter.name, parameter.default
-    get, decode, resolve, description = part.get, part.decode, part.resolve, part.description
+    get, decode, load_decoder, description = part.get, part.decode, part.load_decoder, part.description
 
     def null() -> Any:
         if default is not _EMPTY:
@@ -557,17 +557,17 @@ def _extractor(parameter: inspect.Parameter, part: _Part, nullable: bool, shared
         except Exception as exc:
             raise DecodeError(f"parameter {name!r} cannot decode the {description}: {exc}", parameter=name) from exc
 
-    # A resolver's failure, e.g. a registry's timeout, propagates as it is, so that `retry()` rules retry it.
+    # A decoder loader's failure, e.g. a registry's timeout, propagates as it is, so that `retry()` rules retry it.
     if not shared:
-        if resolve is None:
+        if load_decoder is None:
             return lambda record: null() if (data := get(record)) is None else convert(data, decode)
 
         async def extract(record: ConsumerRecord) -> Any:
-            return null() if (data := get(record)) is None else convert(data, await resolve(data))
+            return null() if (data := get(record)) is None else convert(data, await load_decoder(data))
 
         return extract
 
-    if resolve is None:
+    if load_decoder is None:
 
         def extract_shared(record: ConsumerRecord, values: _Values) -> Any:
             if (data := get(record)) is None:
@@ -582,7 +582,7 @@ def _extractor(parameter: inspect.Parameter, part: _Part, nullable: bool, shared
         if (data := get(record)) is None:
             return null()
         if (value := values.get(part, _UNRESOLVED)) is _UNRESOLVED:
-            value = values[part] = convert(data, await resolve(data))
+            value = values[part] = convert(data, await load_decoder(data))
         return value
 
     return extract_shared_async

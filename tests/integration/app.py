@@ -59,7 +59,7 @@ threading.Thread(target=exit_with, args=(os.getppid(),), daemon=True).start()
 logging.basicConfig(level=logging.INFO, format=f"%(asctime)s [{os.getpid()}] %(name)s %(levelname)s %(message)s")
 config = {name: int(value) for name, value in (option.split("=", 1) for option in options)}
 instance = os.environ.get("POTIK_INSTANCE_ID")
-key_concurrency = os.environ.get("POTIK_KEY_CONCURRENCY")
+max_concurrent_keys = os.environ.get("POTIK_KEY_CONCURRENCY")
 runtime = Runtime(
     Config(
         bootstrap_servers=bootstrap,
@@ -70,6 +70,6 @@ runtime = Runtime(
     ),
     [source],
     copy,
-    key_concurrency={source: int(key_concurrency)} if key_concurrency else None,
+    max_concurrent_keys={source: int(max_concurrent_keys)} if max_concurrent_keys else None,
 )
 anyio.run(runtime.run)

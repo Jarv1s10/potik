@@ -1,6 +1,7 @@
 """How Config builds client options."""
 
-from potik import Config, Producer
+from potik import Config
+from potik.core.config import _producer_options
 
 
 def test_static_transactional_ids_keep_the_prefix_and_differ_per_group() -> None:
@@ -22,13 +23,13 @@ def test_producers_partition_keys_as_the_java_client_unless_told_otherwise() -> 
         return config._producer_config(lambda _error, _message: None)["partitioner"]
 
     assert partitioner(Config(bootstrap_servers="broker:9092", group_id="g")) == "murmur2_random"
-    assert Producer("broker:9092")._config["partitioner"] == "murmur2_random"
+    assert _producer_options({})["partitioner"] == "murmur2_random"
     for config in (
         Config(bootstrap_servers="broker:9092", group_id="g", producer_options={"partitioner": "consistent_random"}),
         Config(bootstrap_servers="broker:9092", group_id="g", options={"partitioner": "consistent_random"}),
     ):
         assert partitioner(config) == "consistent_random"
-    assert Producer("broker:9092", options={"partitioner": "random"})._config["partitioner"] == "random"
+    assert _producer_options({"partitioner": "random"})["partitioner"] == "random"
     config = Config(bootstrap_servers="broker:9092", group_id="g")
     assert "partitioner" not in config.client_config()
     assert "partitioner" not in config._consumer_config()
