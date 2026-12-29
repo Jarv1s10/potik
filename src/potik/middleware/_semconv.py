@@ -8,7 +8,6 @@ from opentelemetry.semconv._incubating.attributes.messaging_attributes import (
     MESSAGING_OPERATION_TYPE,
     MESSAGING_SYSTEM,
     MessagingOperationTypeValues,
-    MessagingSystemValues,
 )
 from opentelemetry.util.types import AttributeValue
 
@@ -17,7 +16,7 @@ from potik.middleware.exception import unwrap_single_exception
 
 type Attributes = dict[str, AttributeValue]
 
-KAFKA: Attributes = {MESSAGING_SYSTEM: MessagingSystemValues.KAFKA.value}
+KAFKA: Attributes = {MESSAGING_SYSTEM: "kafka"}
 
 
 def operation_attributes(name: str, kind: MessagingOperationTypeValues) -> Attributes:
