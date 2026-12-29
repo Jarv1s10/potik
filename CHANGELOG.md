@@ -2,7 +2,7 @@
 
 potik follows [Semantic Versioning](https://semver.org). Before 1.0, a minor version can break the API.
 
-## Unreleased
+## 0.6.0 (2026-12-29)
 
 - `open_producer()` and `open_reply_listener()` open a `Producer` and a `ReplyListener`, which services no longer create themselves. Replace `async with Producer(...)` with `async with open_producer(...)`, `Producer.from_config(config)` with `open_producer_from_config(config)`, and `ReplyListener(...)` with `open_reply_listener(...)`. The arguments stay the same, except that `correlate` is now `read_correlation_id`. Invalid arguments raise when the `async with` block is entered.
 - These public names changed:
